@@ -7,12 +7,16 @@ validation, provider execution, and planning remain the GitHub workflow's job.
 """
 
 import json
-from itertools import groupby
+import hashlib
+from collections.abc import Iterable
+from itertools import chain, groupby
 from typing import Any
 
 from .catalog import Catalog, module_source
+from .config import NAMING_MODULE_PATH
 from .errors import RejectedRequest
 from .models import DeploymentProfile, GenerationPlan, WorkRequest
+from .workspace import Workspace
 
 RESERVED_INPUTS = {"source", "version", "count", "for_each", "depends_on", "providers"}
 HCL_ESCAPES = {
@@ -49,14 +53,26 @@ def _invalid_constant(constant: str) -> None:
     raise ValueError(f"Non-JSON numeric constant: {constant}")
 
 
+def check_root_module_paths(paths: Iterable[str]) -> None:
+    if NAMING_MODULE_PATH in paths:
+        raise RejectedRequest(
+            f"{NAMING_MODULE_PATH} is internal to the Azure resource modules and must not be "
+            "called separately in generated code. Remove any explicit requirement for it and "
+            "use the resource modules' declared naming inputs or defaults instead. "
+            "Cannot proceed; no branch or PR was created.",
+            "Needs information",
+        )
+
+
 def render(
     task_id: int,
     request: WorkRequest,
     plan: GenerationPlan,
     catalog: Catalog,
     profile: DeploymentProfile,
-) -> str:
-    """Preflight a composition and return one standalone Terraform HCL root.
+    workspace: Workspace | None = None,
+) -> dict[str, str]:
+    """Preflight a composition and construct matching native HCL files.
 
     Every requested capability and explicit module must be accounted for. Inputs
     must belong to catalog interfaces, required values must exist, and profile
@@ -64,6 +80,9 @@ def render(
     expressions; all other model-supplied strings remain escaped literals.
     Rejections happen before Publisher can create a branch or PR.
     """
+    check_root_module_paths(chain(
+        request.required_module_paths, (module.module_path for module in plan.modules)
+    ))
     if plan.clarification:
         raise RejectedRequest(plan.clarification[:2000], "Needs information")
     if plan.unavailable_capabilities:
@@ -89,9 +108,23 @@ def render(
         )
     if set(request.required_module_paths) - {module.module_path for module in plan.modules}:
         raise RejectedRequest("The composition omitted an explicitly required module.", "Needs information")
+    if request.operation == "update":
+        if workspace is None or set(selected) != set(request.target_modules):
+            raise RejectedRequest("The update must account for exactly the requested target_modules.", "Needs information")
+        for name, selection in selected.items():
+            if selection.module_path != workspace.module_path(name):
+                raise RejectedRequest("An input update cannot replace an existing module source.", "Needs information")
+    elif workspace is not None:
+        raise RejectedRequest("Existing-code edits require operation update.", "Needs information")
 
-    names = {name: f"ado_{task_id}_{name}" for name in selected}
-    dependencies: dict[str, set[str]] = {name: set() for name in selected}
+    names = {name: name if workspace else f"ado_{task_id}_{name}" for name in selected}
+    dependencies: dict[str, set[str]] = (
+        workspace.dependencies({name: {assignment.name for assignment in module.inputs} for name, module in selected.items()})
+        if workspace else {name: set() for name in selected}
+    )
+    declarations: dict[str, str] = {}
+    variable_values: dict[str, str] = {}
+    variable_origins: dict[str, tuple[str, str, tuple[str | int, ...]]] = {}
 
     def value(node: Any, owner: str, depth: int = 0, indent: int = 2) -> str:
         """Encode literals and construct only catalog-checked output expressions.
@@ -102,6 +135,8 @@ def render(
         if depth > 30:
             raise RejectedRequest("A module input exceeds the nesting limit.", "Needs information")
         if isinstance(node, dict):
+            if "$remove" in node:
+                raise RejectedRequest("Removal markers are only valid in existing-object update patches.", "Needs information")
             if "$module_output" in node:
                 reference = node["$module_output"]
                 if (
@@ -145,6 +180,55 @@ def render(
         except ValueError as error:
             raise RejectedRequest("Module inputs must use finite JSON numbers.", "Needs information") from error
 
+    def contains_reference(node: Any, depth: int = 0) -> bool:
+        if depth > 30:
+            raise RejectedRequest("A module input exceeds the nesting limit.", "Needs information")
+        if isinstance(node, dict):
+            return "$module_output" in node or any(contains_reference(child, depth + 1) for child in node.values())
+        return isinstance(node, list) and any(contains_reference(child, depth + 1) for child in node)
+
+    def bind(node: Any, owner: str, argument: str, path: tuple[str | int, ...] = (), indent: int = 2) -> str:
+        if len(path) > 30:
+            raise RejectedRequest("A module input exceeds the nesting limit.", "Needs information")
+        if not contains_reference(node):
+            name = workspace.variable_for(owner, argument) if workspace and not path else None
+            if name is None:
+                name = f"{names[owner]}_{argument}"
+                if path:
+                    name += "_" + hashlib.sha256(json.dumps(path).encode()).hexdigest()[:12]
+                if workspace and name in workspace.variables:
+                    raise RejectedRequest(
+                        f"Variable {name} already exists outside this input; use a dedicated variable.",
+                        "Needs information",
+                    )
+            origin = owner, argument, path
+            if name in variable_origins and variable_origins[name] != origin:
+                raise RejectedRequest("Generated variable names collide; use distinct module/input names.", "Needs information")
+            variable_origins[name] = origin
+            kind = (
+                "bool" if isinstance(node, bool) else
+                "number" if isinstance(node, (int, float)) else
+                "string" if isinstance(node, str) else "any"
+            )
+            sensitive = catalog.modules[selected[owner].module_path].variables[argument].sensitive
+            declaration = {"type": kind, **({"sensitive": "true"} if sensitive else {})}
+            declarations[name] = f'variable "{name}" {{\n{_attributes(declaration, 2)}\n}}'
+            variable_values[name] = value(node, owner, indent=0)
+            return f"var.{name}"
+        if isinstance(node, dict):
+            if "$module_output" in node:
+                return value(node, owner)
+            entries = {
+                key if _identifier(key) else _quoted(key): bind(child, owner, argument, (*path, key), indent + 2)
+                for key, child in node.items()
+            }
+            return "{\n" + _attributes(entries, indent + 2) + "\n" + " " * indent + "}"
+        items = [
+            " " * (indent + 2) + bind(child, owner, argument, (*path, index), indent + 2) + ","
+            for index, child in enumerate(node)
+        ]
+        return "[\n" + "\n".join(items) + "\n" + " " * indent + "]"
+
     modules: dict[str, dict[str, str]] = {}
     for name, selection in selected.items():
         schema = catalog.modules[selection.module_path]
@@ -165,17 +249,25 @@ def render(
                 )
             except (ValueError, RecursionError) as error:
                 raise RejectedRequest(f"Input {key} must contain a JSON value.", "Needs information") from error
-            arguments[key] = decoded
+            if key == "tags" and isinstance(decoded, dict) and any(
+                tag in profile.tags and isinstance(child, dict) and "$remove" in child
+                for tag, child in decoded.items()
+            ):
+                raise RejectedRequest("Required deployment-profile tags cannot be removed.", "Needs information")
+            arguments[key] = (
+                workspace.merge_input(name, key, decoded, schema.variables[key].default)
+                if workspace else decoded
+            )
         # Inject policy defaults only when the module actually declares the input.
         for key, default in {
             "location": profile.location,
             "subscription_id": profile.subscription_id,
         }.items():
-            if key in schema.variables:
+            if key in schema.variables and (workspace is None or key in arguments):
                 if key in arguments and arguments[key] != default:
                     raise RejectedRequest(f"Input {key} must match the administrator deployment profile.")
                 arguments[key] = default
-        if "tags" in schema.variables:
+        if "tags" in schema.variables and (workspace is None or "tags" in arguments):
             tags = arguments.get("tags", {})
             if not isinstance(tags, dict) or "$module_output" in tags:
                 raise RejectedRequest("Tags must be literal JSON so required profile tags can be enforced.")
@@ -183,15 +275,16 @@ def render(
                 raise RejectedRequest("Input tags conflict with the administrator deployment profile.")
             arguments["tags"] = {**tags, **profile.tags}
         required = {key for key, variable in schema.variables.items() if variable.required}
-        if required - arguments.keys():
+        present = arguments.keys() | (workspace.modules[name].attributes.keys() if workspace else set())
+        if required - present:
             raise RejectedRequest(
                 f"Required inputs are missing for {selection.module_path}: "
-                + ", ".join(sorted(required - arguments.keys())),
+                + ", ".join(sorted(required - present)),
                 "Needs information",
             )
         modules[names[name]] = {
-            "source": _quoted(module_source(selection.module_path, catalog.commit)),
-            **{key: value(node, name) for key, node in arguments.items()},
+            **({"source": _quoted(module_source(selection.module_path, catalog.commit))} if workspace is None else {}),
+            **{key: bind(node, name, key) for key, node in arguments.items()},
         }
 
     # Remove dependency-free instances until no graph remains or a cycle is found.
@@ -201,6 +294,10 @@ def render(
         if not ready:
             raise RejectedRequest("Module output references contain a cycle.", "Needs information")
         remaining -= ready
+    if workspace is not None:
+        return workspace.apply(modules, declarations, variable_values)
+    declarations["subscription_id"] = 'variable "subscription_id" {\n  type = string\n}'
+    variable_values["subscription_id"] = _quoted(profile.subscription_id)
     # This fixed root shape offers no resource, data, or provisioner entry point.
     blocks = [
         "terraform {\n"
@@ -214,11 +311,15 @@ def render(
         "}",
         'provider "azurerm" {\n'
         "  features {}\n\n"
-        f"  subscription_id = {_quoted(profile.subscription_id)}\n"
+        "  subscription_id = var.subscription_id\n"
         "}",
     ]
     blocks.extend(
         f'module "{name}" {{\n{_attributes(arguments, 2)}\n}}'
         for name, arguments in modules.items()
     )
-    return "\n\n".join(blocks) + "\n"
+    return {
+        "main.tf": "\n\n".join(blocks) + "\n",
+        "variables.tf": "\n\n".join(declarations.values()) + "\n",
+        "terraform.tfvars": _attributes(variable_values, 0) + "\n",
+    }

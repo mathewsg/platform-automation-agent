@@ -58,6 +58,15 @@ class MemoryGitHub:
             }
         raise AssertionError(path)
 
+    def seed_files(self, files):
+        self.trees["seed"] = []
+        for path, content in files.items():
+            data = content.encode()
+            sha = hashlib.sha1(data).hexdigest()
+            self.blobs[sha] = data
+            self.trees["seed"].append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
+        self.commits["base"]["tree"] = {"sha": "seed"}
+
     def request(self, method, repository, path, **kwargs):
         """Dispatch the small API surface and preserve observable write effects.
 
@@ -142,10 +151,23 @@ class PublishingTests(unittest.TestCase):
         self.record = {}
         self.arguments = {
             "task_id": 42, "fingerprint": "a" * 64, "repository": "example/workloads",
-            "directory": "stacks/dev", "base_branch": None,
-            "content": 'terraform {\n  required_version = ">= 1.5"\n}\n',
+            "directory": "stacks/dev", "base_branch": None, "operation": "create",
+            "files": {
+                "main.tf": 'terraform {\n  required_version = ">= 1.5"\n}\n',
+                "variables.tf": 'variable "name" {\n  type = string\n}\n',
+                "terraform.tfvars": 'name = "demo"\n',
+            },
             "previous": self.record, "checkpoint": self.record.update,
         }
+
+    def publish(self, **arguments):
+        arguments = {**self.arguments, **arguments}
+        files = arguments.pop("files")
+        snapshot = self.publisher.prepare(**arguments)
+        return self.publisher.publish(
+            task_id=arguments["task_id"], fingerprint=arguments["fingerprint"],
+            snapshot=snapshot, files=files, previous=self.record, checkpoint=self.record.update,
+        )
 
     def legacy_publication(self):
         """Seed an open task PR and the ownership proof from the JSON renderer."""
@@ -177,32 +199,43 @@ class PublishingTests(unittest.TestCase):
         """Prove PendingCommit can recover an acknowledged-unknown Git mutation."""
         self.github.fail_after_ref = True
         with self.assertRaises(IntegrationError):
-            self.publisher.publish(**self.arguments)
-        first = self.publisher.publish(**self.arguments)
-        second = self.publisher.publish(**self.arguments)
+            self.publish()
+        first = self.publish()
+        second = self.publish()
         self.assertEqual(first, second)
         self.assertEqual(self.github.ref_updates, 1)
         self.assertEqual(len(self.github.pulls), 1)
         self.assertEqual(self.github.branches["main"], "base")
         tree = self.github.trees[self.github.commits[first.head]["tree"]["sha"]]
-        self.assertEqual([entry["path"] for entry in tree], ["stacks/dev/agent-task-42.tf"])
+        self.assertEqual({entry["path"] for entry in tree}, {
+            "stacks/dev/main.tf", "stacks/dev/variables.tf", "stacks/dev/terraform.tfvars",
+        })
+        for entry in tree:
+            self.assertEqual(
+                self.github.blobs[entry["sha"]], self.arguments["files"][entry["path"].split("/")[-1]].encode()
+            )
 
     def test_legacy_json_is_replaced_by_hcl_in_the_existing_pr(self):
         branch = self.legacy_publication()
-        result = self.publisher.publish(**self.arguments)
+        result = self.publish()
         tree = self.github.trees[self.github.commits[result.head]["tree"]["sha"]]
         self.assertEqual(result.branch, branch)
         self.assertEqual(len(self.github.pulls), 1)
-        self.assertEqual([entry["path"] for entry in tree], ["stacks/dev/agent-task-42.tf"])
-        self.assertEqual(self.github.blobs[tree[0]["sha"]], self.arguments["content"].encode())
+        self.assertEqual({entry["path"] for entry in tree}, {
+            "stacks/dev/main.tf", "stacks/dev/variables.tf", "stacks/dev/terraform.tfvars",
+        })
+        for entry in tree:
+            self.assertEqual(
+                self.github.blobs[entry["sha"]], self.arguments["files"][entry["path"].split("/")[-1]].encode()
+            )
 
     def test_legacy_migration_recovers_a_lost_ref_update_without_duplicate_writes(self):
         self.legacy_publication()
         self.github.fail_after_ref = True
         with self.assertRaises(IntegrationError):
-            self.publisher.publish(**self.arguments)
-        result = self.publisher.publish(**self.arguments)
-        self.assertEqual(self.publisher.publish(**self.arguments), result)
+            self.publish()
+        result = self.publish()
+        self.assertEqual(self.publish(), result)
         self.assertEqual(self.github.ref_updates, 1)
         self.assertEqual(len(self.github.pulls), 1)
 
@@ -210,7 +243,7 @@ class PublishingTests(unittest.TestCase):
         branch = self.legacy_publication()
         self.record["ContentHash"] = "unrecognized-content"
         with self.assertRaisesRegex(RejectedRequest, "changed outside this agent"):
-            self.publisher.publish(**self.arguments)
+            self.publish()
         self.assertEqual(self.github.branches[branch], "legacy-head")
         self.assertEqual(self.github.ref_updates, 0)
 
@@ -220,7 +253,7 @@ class PublishingTests(unittest.TestCase):
         existing["path"] = "stacks/dev/agent-task-42.tf"
         self.github.trees["legacy-tree"].append(existing)
         with self.assertRaises(RejectedRequest):
-            self.publisher.publish(**self.arguments)
+            self.publish()
         self.assertEqual(self.github.branches[branch], "legacy-head")
         self.assertEqual(self.github.ref_updates, 0)
 
@@ -230,36 +263,114 @@ class PublishingTests(unittest.TestCase):
         self.github.pulls[0]["state"] = "closed"
         self.record["Repository"] = "other/workloads"
         with self.assertRaisesRegex(RejectedRequest, "not owned"):
-            self.publisher.publish(**self.arguments)
+            self.publish()
         self.assertEqual(self.github.ref_updates, 0)
 
     def test_human_branch_changes_are_not_overwritten(self):
-        first = self.publisher.publish(**self.arguments)
+        first = self.publish()
         self.github.commits["human"] = {
             "message": "Human edit", "tree": self.github.commits[first.head]["tree"]
         }
         self.github.branches[first.branch] = "human"
         with self.assertRaisesRegex(RejectedRequest, "human changes"):
-            self.publisher.publish(**self.arguments)
+            self.publish()
         self.assertEqual(self.github.branches[first.branch], "human")
         self.assertEqual(self.github.ref_updates, 1)
 
     def test_changed_request_reuses_open_pr_and_updates_its_fingerprint(self):
-        first = self.publisher.publish(**self.arguments)
+        first = self.publish()
         updated = {
             **self.arguments, "fingerprint": "b" * 64,
-            "content": 'terraform {\n  required_version = ">= 1.6"\n}\n',
+            "files": {
+                **self.arguments["files"], "main.tf": 'terraform {\n  required_version = ">= 1.6"\n}\n',
+            },
         }
-        second = self.publisher.publish(**updated)
+        second = self.publish(**updated)
         self.assertEqual(first.branch, second.branch)
         self.assertEqual(len(self.github.pulls), 1)
         self.assertIn("b" * 64, self.github.pulls[0]["body"])
 
     def test_unauthorized_destination_causes_no_git_writes(self):
         with self.assertRaisesRegex(RejectedRequest, "allowlist"):
-            self.publisher.publish(**{**self.arguments, "repository": "other/repository"})
+            self.publish(repository="other/repository")
         self.assertEqual(self.github.ref_updates, 0)
         self.assertEqual(self.github.pulls, [])
+
+    def test_root_publication_has_no_dot_prefix_and_preserves_nested_stacks(self):
+        self.github.seed_files({
+            "README.md": "untouched",
+            "stacks/other/main.tf": 'resource "terraform_data" "existing" {}',
+            ".ignored.tf": "Terraform ignores this file.",
+            "~ignored.auto.tfvars": "Terraform ignores this file too.",
+        })
+        result = self.publish(directory=".")
+        files = {
+            entry["path"]: self.github.blobs[entry["sha"]]
+            for entry in self.github.trees[self.github.commits[result.head]["tree"]["sha"]]
+        }
+        self.assertEqual(set(files), {
+            "main.tf", "variables.tf", "terraform.tfvars", "README.md", "stacks/other/main.tf",
+            ".ignored.tf", "~ignored.auto.tfvars",
+        })
+        self.assertEqual(files["README.md"], b"untouched")
+        self.assertEqual(files["stacks/other/main.tf"], b'resource "terraform_data" "existing" {}')
+
+    def test_create_does_not_replace_handwritten_root_terraform(self):
+        self.github.seed_files({"main.tf": "# Hand-written file\n"})
+        with self.assertRaisesRegex(RejectedRequest, "operation update"):
+            self.publish(directory=".")
+        self.assertEqual(self.github.branches, {"main": "base"})
+
+    def test_handwritten_update_is_atomic_and_recovers_lost_response(self):
+        self.github.seed_files({
+            "main.tf": "# Hand-written module; keep byte-for-byte\n",
+            "terraform.tfvars": 'name = "old"\n',
+            "unrelated.tf": "# Preserve all other blocks\n",
+        })
+        arguments = {
+            "directory": ".", "operation": "update",
+            "files": {"terraform.tfvars": 'name = "new"\n'},
+        }
+        self.github.fail_after_ref = True
+        with self.assertRaises(IntegrationError):
+            self.publish(**arguments)
+        result = self.publish(**arguments)
+        self.assertEqual(self.publish(**arguments), result)
+        files = {
+            entry["path"]: self.github.blobs[entry["sha"]]
+            for entry in self.github.trees[self.github.commits[result.head]["tree"]["sha"]]
+        }
+        self.assertEqual(files["main.tf"], b"# Hand-written module; keep byte-for-byte\n")
+        self.assertEqual(files["unrelated.tf"], b"# Preserve all other blocks\n")
+        self.assertEqual(files["terraform.tfvars"], b'name = "new"\n')
+        self.assertEqual(self.github.ref_updates, 1)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    def test_concurrent_base_change_after_inspection_prevents_publication(self):
+        arguments = {key: value for key, value in self.arguments.items() if key != "files"}
+        snapshot = self.publisher.prepare(**arguments)
+        self.github.commits["human"] = {
+            "message": "Concurrent human commit", "tree": {"sha": "empty"},
+        }
+        self.github.branches["main"] = "human"
+        with self.assertRaisesRegex(RejectedRequest, "changed while composing"):
+            self.publisher.publish(
+                task_id=42, fingerprint=self.arguments["fingerprint"], snapshot=snapshot,
+                files=self.arguments["files"], previous=self.record, checkpoint=self.record.update,
+            )
+        self.assertEqual(self.github.branches, {"main": "human"})
+        self.assertEqual(self.github.ref_updates, 0)
+
+    def test_changed_companion_file_is_not_overwritten_on_regeneration(self):
+        result = self.publish()
+        tree = self.github.trees[self.github.commits[result.head]["tree"]["sha"]]
+        self.github.blobs["changed-variables"] = b"# Edited outside the agent\n"
+        for entry in tree:
+            if entry["path"].endswith("/variables.tf"):
+                entry["sha"] = "changed-variables"
+        with self.assertRaisesRegex(RejectedRequest, "changed outside this agent"):
+            self.publish(fingerprint="b" * 64)
+        self.assertEqual(self.github.ref_updates, 1)
 
 
 class ArchiveDownloadTests(unittest.TestCase):

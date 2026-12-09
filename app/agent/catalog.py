@@ -2,8 +2,8 @@
 
 Administrator-selected directories and immediate children matched by trailing /*
 selectors become selectable. Discovery uses only the pinned archive and excludes
-example/test/hidden folders. Nested dependencies remain part of the approved
-module implementation and are not checked. Indexing parses text without
+example/test/hidden folders and the internal naming module. Nested dependencies
+remain part of the approved module implementation and are not checked. Indexing parses text without
 executing Terraform/scripts or extracting repository files onto disk.
 """
 
@@ -19,7 +19,7 @@ from hcl2.utils import SerializationOptions
 from lark.exceptions import LarkError
 from pydantic import Field
 
-from .config import MODULE_REPOSITORY, is_module_directory_selector
+from .config import MODULE_REPOSITORY, NAMING_MODULE_PATH, is_module_directory_selector
 from .errors import IntegrationError
 from .github import GitHub
 from .models import StrictModel
@@ -34,6 +34,7 @@ class Variable(StrictModel):
     description: str
     default: Any = None
     validations: list[Any] = Field(default_factory=list)
+    sensitive: bool = False
 
 
 # README text aids discovery; declared variables/outputs define the interface.
@@ -64,6 +65,7 @@ def resolve_module_directories(selectors: tuple[str, ...], available: set[str]) 
     when another selector succeeds; otherwise a typo could silently omit modules.
     Sorting/deduplication keeps catalogs repeatable when exact/glob entries overlap.
     Cached catalogs use this helper too, to reject paths outside their selectors.
+    The internal naming module cannot be selected, even by an exact selector.
     """
     if not selectors:
         raise IntegrationError("At least one approved module directory selector is required.")
@@ -73,11 +75,18 @@ def resolve_module_directories(selectors: tuple[str, ...], available: set[str]) 
             raise IntegrationError(
                 f"Unsupported module directory selector {selector}. Use an exact directory or a trailing /*."
             )
+        if selector == NAMING_MODULE_PATH:
+            raise IntegrationError(
+                f"Approved catalog directory {NAMING_MODULE_PATH} is internal to resource modules, "
+                "not a selectable root module. Remove it from module_directories; "
+                "this is a catalog configuration error."
+            )
         if selector.endswith("/*"):
             parent = selector[:-2]
             matches = {
                 directory for directory in available
-                if str(PurePosixPath(directory).parent) == parent
+                if directory != NAMING_MODULE_PATH
+                and str(PurePosixPath(directory).parent) == parent
                 and all(
                     not part.startswith(".") and part.casefold() not in DISCOVERY_EXCLUDED_DIRECTORIES
                     for part in PurePosixPath(directory).parts
@@ -214,6 +223,7 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
                     type=str(body.get("type", "any")),
                     description=str(body.get("description", "")),
                     default=body.get("default"),
+                    sensitive=body.get("sensitive", False),
                     validations=(
                         [body["validation"]] if isinstance(body.get("validation"), dict)
                         else body.get("validation", [])

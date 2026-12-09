@@ -11,13 +11,13 @@ import json
 import re
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .errors import RejectedRequest
 
-Identifier = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,47}$")]
+Identifier = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")]
 
 
 # Keep schema-model explanations in comments: Pydantic class docstrings become
@@ -39,12 +39,14 @@ class DeploymentProfile(StrictModel):
 # User input chooses only an approved destination/profile and describes intent.
 class WorkRequest(StrictModel):
     target_repository: Annotated[str, Field(max_length=256)]
-    target_directory: Annotated[str, Field(max_length=512)]
+    target_directory: Annotated[str, Field(max_length=512)] = "."
     deployment_profile: str
     capabilities: Annotated[list[str], Field(min_length=1, max_length=30)]
     requirements: Annotated[str, Field(min_length=1, max_length=20000)]
     base_branch: str | None = None
     required_module_paths: list[str] = Field(default_factory=list)
+    operation: Literal["create", "update"] = "create"
+    target_modules: Annotated[list[Identifier], Field(max_length=30)] = Field(default_factory=list)
 
     @field_validator("target_repository")
     @classmethod
@@ -57,11 +59,13 @@ class WorkRequest(StrictModel):
     @field_validator("target_directory")
     @classmethod
     def directory(cls, value: str) -> str:
-        """Restrict publication to a non-hidden, non-root GitHub-relative path.
+        """Allow the repository root or a safe GitHub-relative directory.
 
         These are repository paths, not Windows filesystem paths. Rejecting
         traversal and hidden components also protects workflow/git directories.
         """
+        if value == ".":
+            return value
         parts = value.split("/")
         if (
             not value
@@ -70,8 +74,18 @@ class WorkRequest(StrictModel):
             or PurePosixPath(value).is_absolute()
             or ":" in value
         ):
-            raise ValueError("Use a non-root relative GitHub directory without hidden paths.")
+            raise ValueError("Use . for the root or a relative GitHub directory without hidden paths.")
         return value
+
+    @model_validator(mode="after")
+    def update_targets(self) -> "WorkRequest":
+        if len(set(self.target_modules)) != len(self.target_modules):
+            raise ValueError("target_modules must be unique.")
+        if self.operation == "update" and not self.target_modules:
+            raise ValueError("Update requests must explicitly list target_modules.")
+        if self.operation == "create" and self.target_modules:
+            raise ValueError("target_modules is only used with operation update.")
+        return self
 
     @field_validator("capabilities")
     @classmethod

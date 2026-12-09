@@ -11,6 +11,7 @@ import hashlib
 import html
 import io
 import json
+import re
 import tarfile
 import unittest
 from contextlib import nullcontext
@@ -27,7 +28,7 @@ from agent.boards import Boards
 from agent.catalog import Catalog, Module, Variable, build_catalog, module_source
 from agent.config import Settings, is_module_directory_selector
 from agent.errors import IntegrationError, RejectedRequest
-from agent.github import Publication, Publisher
+from agent.github import Publication, Publisher, RepositorySnapshot
 from agent.models import (
     Assignment, Coverage, DeploymentProfile, GenerationPlan, ModuleSelection,
     QueueMessage, WorkItem, WorkRequest, parse_request,
@@ -35,6 +36,7 @@ from agent.models import (
 from agent.render import render
 from agent.service import Agent
 from agent.storage import Claim, Storage
+from agent.workspace import Workspace
 
 COMMIT = "a" * 40
 PROFILE = DeploymentProfile(
@@ -108,11 +110,6 @@ def plan(**changes):
 
 def hcl_document(content):
     """Parse HCL blocks and decode the renderer's quoted string literals."""
-    document = hcl2.loads(content, serialization_options=SerializationOptions(
-        strip_string_quotes=False, explicit_blocks=False,
-        with_comments=False, preserve_heredocs=False,
-    ))
-
     def unquote(value):
         if isinstance(value, dict):
             return {unquote(key): unquote(child) for key, child in value.items()}
@@ -122,7 +119,32 @@ def hcl_document(content):
             return json.loads(value)
         return value
 
-    document = unquote(document)
+    def parse(text):
+        return unquote(hcl2.loads(text, serialization_options=SerializationOptions(
+            strip_string_quotes=False, explicit_blocks=False,
+            with_comments=False, preserve_heredocs=False,
+        )))
+
+    files = content if isinstance(content, dict) else None
+    document = parse(files["main.tf"] if files else content)
+    if files:
+        values = parse(files["terraform.tfvars"])
+        declarations = {
+            name for block in parse(files["variables.tf"]).get("variable", []) for name in block
+        }
+        if declarations != values.keys():
+            raise AssertionError("Variable declarations and tfvars keys must match.")
+
+        def resolve(value):
+            if isinstance(value, dict):
+                return {key: resolve(child) for key, child in value.items()}
+            if isinstance(value, list):
+                return [resolve(child) for child in value]
+            if isinstance(value, str) and value.startswith("${var.") and value.endswith("}"):
+                return values[value[6:-1]]
+            return value
+
+        document = resolve(document)
     document["module"] = {
         name: body for block in document.get("module", []) for name, body in block.items()
     }
@@ -256,7 +278,7 @@ class RequestAndRenderingTests(unittest.TestCase):
         composition = plan()
         composition.modules[0].inputs[0].value_json = '"${file(\\"secret\\")} %{ if true }"'
         content = render(42, work_request(), composition, catalog(), PROFILE)
-        self.assertTrue(content.startswith("terraform {\n"))
+        self.assertTrue(content["main.tf"].startswith("terraform {\n"))
         output = hcl_document(content)
         self.assertEqual(set(output), {"terraform", "provider", "module"})
         module = output["module"]["ado_42_group"]
@@ -264,6 +286,60 @@ class RequestAndRenderingTests(unittest.TestCase):
         self.assertEqual(module["name"], '$${file("secret")} %%{ if true }')
         self.assertEqual(module["location"], "uksouth")
         self.assertEqual(module["tags"], {"environment": "dev"})
+
+    def test_root_variable_declarations_tfvars_and_references_match(self):
+        files = render(42, work_request(), plan(), catalog(), PROFILE)
+        self.assertEqual(set(files), {"main.tf", "variables.tf", "terraform.tfvars"})
+        declarations = hcl2.loads(files["variables.tf"])["variable"]
+        names = {name.strip('"') for block in declarations for name in block}
+        values = {name.strip('"') for name in hcl2.loads(files["terraform.tfvars"])}
+        references = set(re.findall(r"\bvar\.([A-Za-z0-9_-]+)", files["main.tf"]))
+        self.assertEqual(names, values)
+        self.assertEqual(names, references)
+        self.assertIn("var.ado_42_group_name", files["main.tf"])
+        self.assertNotIn("$module_output", files["terraform.tfvars"])
+
+    def test_standalone_naming_is_rejected_by_source_path_even_in_an_old_catalog(self):
+        schemas = catalog()
+        schemas.modules["modules/naming"] = Module(
+            path="modules/naming", description="Internal naming helper",
+            variables={}, outputs=["name"],
+        )
+        composition = plan()
+        composition.modules.append(ModuleSelection(
+            name="names", module_path="modules/naming", inputs=[],
+        ))
+        composition.modules[0].inputs[0].value_json = json.dumps({
+            "$module_output": {"module": "names", "output": "name"}
+        })
+        cases = [
+            (work_request(), composition),
+            (work_request(required_module_paths=["modules/naming"]), plan()),
+        ]
+        for request, answer in cases:
+            with self.subTest(required=request.required_module_paths):
+                with self.assertRaisesRegex(RejectedRequest, "naming.*internal") as raised:
+                    render(42, request, answer, schemas, PROFILE)
+                self.assertEqual(raised.exception.status, "Needs information")
+
+    def test_resource_naming_input_and_instance_name_remain_supported(self):
+        schemas = catalog()
+        schemas.modules["modules/group"].variables["naming"] = Variable(
+            required=True, type="map(string)", description="Resource naming inputs",
+        )
+        naming = {"prefix": "demo", "suffix": "dev"}
+        composition = plan()
+        composition.modules[0].name = "naming"
+        composition.modules[0].inputs.append(
+            Assignment(name="naming", value_json=json.dumps(naming))
+        )
+        composition.coverage[0].module_names = ["naming"]
+        output = hcl_document(render(42, work_request(), composition, schemas, PROFILE))
+        self.assertEqual(set(output["module"]), {"ado_42_naming"})
+        self.assertEqual(output["module"]["ado_42_naming"]["naming"], naming)
+        self.assertEqual(
+            output["module"]["ado_42_naming"]["source"], module_source("modules/group", COMMIT)
+        )
 
     def test_hcl_preserves_literal_types_special_strings_and_object_keys(self):
         schemas = catalog()
@@ -339,7 +415,7 @@ class RequestAndRenderingTests(unittest.TestCase):
         ))
         content = render(42, work_request(), composition, schemas, PROFILE)
         output = hcl_document(content)
-        self.assertRegex(content, r"\bid\s*=\s*module\.ado_42_group\.id\b")
+        self.assertRegex(content["main.tf"], r"\bid\s*=\s*module\.ado_42_group\.id\b")
         self.assertEqual(
             output["module"]["ado_42_consumer"]["settings"],
             {"id": "${module.ado_42_group.id}", "literal": "$${untrusted.expression}"},
@@ -434,6 +510,36 @@ class CatalogTests(unittest.TestCase):
         })
         result = build_catalog(github, COMMIT, ("modules/*",))
         self.assertEqual(set(result.modules), {"modules/group"})
+
+    def test_naming_stays_internal_while_resource_naming_inputs_are_indexed(self):
+        github = Mock()
+        github.archive.return_value = self.archive({
+            "modules/group/main.tf": (
+                'variable "name" { type = string }\n'
+                'variable "naming" { type = map(string) default = {} }\n'
+                'module "names" { source = "../naming" }\n'
+            ),
+            "modules/naming/main.tf": 'variable "suffix" { type = list(string) }',
+            "modules/naming-options/main.tf": 'output "id" { value = "fixture" }',
+        })
+        result = build_catalog(github, COMMIT, ("modules/*",))
+        self.assertEqual(set(result.modules), {"modules/group", "modules/naming-options"})
+        self.assertEqual(set(result.modules["modules/group"].variables), {"name", "naming"})
+        self.assertFalse(result.modules["modules/group"].variables["naming"].required)
+        self.assertEqual(result.modules["modules/group"].variables["naming"].default, {})
+
+    def test_explicit_or_only_naming_selection_cannot_create_a_catalog(self):
+        github = Mock()
+        github.archive.return_value = self.archive({
+            "modules/naming/main.tf": 'output "name" { value = "fixture" }',
+        })
+        for selectors, reason in (
+            (("modules/naming",), "naming.*internal"),
+            (("modules/*",), "matched no reusable child"),
+        ):
+            with self.subTest(selectors=selectors):
+                with self.assertRaisesRegex(IntegrationError, reason):
+                    build_catalog(github, COMMIT, selectors)
 
     def test_wildcard_discovers_only_immediate_reusable_children_and_deduplicates(self):
         github = Mock()
@@ -544,7 +650,8 @@ class CatalogCacheTests(unittest.TestCase):
 
     def test_cache_rejects_unselected_nested_hidden_or_test_modules(self):
         for extra in (
-            "unapproved/group", "modules/group/internal", "modules/tests", "modules/.hidden"
+            "unapproved/group", "modules/group/internal", "modules/tests", "modules/.hidden",
+            "modules/naming",
         ):
             with self.subTest(extra=extra):
                 cached = catalog()
@@ -554,6 +661,25 @@ class CatalogCacheTests(unittest.TestCase):
                 self.storage.read_blob.return_value = cached.model_dump_json().encode()
                 with self.assertRaisesRegex(IntegrationError, "Persisted catalog does not match"):
                     self.agent._catalog(COMMIT)
+
+    def test_legacy_catalog_with_naming_is_rebuilt_instead_of_reused(self):
+        legacy = catalog()
+        legacy.modules["modules/naming"] = Module(
+            path="modules/naming", description="Internal naming helper",
+            variables={}, outputs=["name"],
+        )
+        self.storage.read_blob.side_effect = (
+            lambda key: legacy.model_dump_json().encode() if key.startswith(("v1/catalog/", "v2/catalog/")) else None
+        )
+        current = catalog()
+        with patch("agent.service.build_catalog", return_value=current) as builder:
+            self.assertEqual(self.agent._catalog(COMMIT), current)
+        builder.assert_called_once_with(
+            self.agent.catalog_github, COMMIT, self.agent.settings.module_directories
+        )
+        self.storage.write_blob.assert_called_once_with(
+            self.storage.read_blob.call_args.args[0], current.model_dump_json().encode()
+        )
 
     def test_exact_directory_cache_still_rejects_other_direct_children(self):
         self.agent.settings = settings()
@@ -596,6 +722,14 @@ class ModuleRevisionTests(unittest.TestCase):
         self.assertEqual(self.agent._module_commit(self.claim), COMMIT)
         self.github.branch_commit.assert_not_called()
         self.assertEqual(self.claim.record["ModuleCommit"], COMMIT)
+
+    def test_existing_module_input_updates_keep_the_existing_pin(self):
+        self.assertEqual(self.agent._module_commit(self.claim, COMMIT), COMMIT)
+        self.github.branch_commit.assert_not_called()
+        self.assertEqual(self.claim.record["ModuleCommit"], COMMIT)
+        self.agent.settings = replace(self.agent.settings, module_commit="d" * 40)
+        with self.assertRaisesRegex(RejectedRequest, "administrator"):
+            self.agent._module_commit(self.claim, COMMIT)
 
     def test_corrupt_saved_pin_does_not_silently_track_a_newer_commit(self):
         self.claim.record.update({
@@ -710,6 +844,9 @@ class AgentWorkflowTests(unittest.TestCase):
         self.planner = Mock()
         self.planner.compose.return_value = plan()
         self.publisher = Mock()
+        self.publisher.prepare.return_value = RepositorySnapshot(
+            "example/workloads", "stacks/dev", "main", "automation/test", "base", "create", {},
+        )
         self.publisher.publish.return_value = Publication(
             "https://github.com/example/workloads/pull/1", "automation/test", "head", "digest"
         )
@@ -727,6 +864,67 @@ class AgentWorkflowTests(unittest.TestCase):
         self.assertEqual(self.boards.finish.call_args.args[2], "PR created")
         self.assertIn("has not validated or applied", self.boards.finish.call_args.args[3])
 
+    def test_root_default_and_handwritten_update_flow_publish_matching_files(self):
+        from test_publishing import MemoryGitHub
+
+        github = MemoryGitHub()
+        self.agent.publisher = Publisher(github, self.settings.allowed_repositories)
+        self.storage.checkpoint.side_effect = lambda claim, values: claim.record.update(values)
+        request = work_request().model_dump()
+        del request["target_directory"]
+        self.item.fields["System.Description"] = json.dumps(request)
+        self.message.fingerprint = self.item.fingerprint(
+            self.settings.request_field, self.settings.policy_revision
+        )
+        self.agent.process(self.message)
+        first = self.claim.record["Head"]
+        first_files = {
+            entry["path"]: github.blobs[entry["sha"]].decode()
+            for entry in github.trees[github.commits[first]["tree"]["sha"]]
+        }
+        self.assertEqual(set(first_files), {"main.tf", "variables.tf", "terraform.tfvars"})
+        self.assertEqual(self.boards.finish.call_args.args[2], "PR created")
+
+        github.seed_files({
+            "main.tf": (
+                '# Hand-written module; preserve this comment.\nmodule "group" {\n'
+                f'  source = "{module_source("modules/group", COMMIT)}"\n'
+                '  name = var.group_name # preserve this too\n  location = "uksouth"\n}\n'
+            ),
+            "variables.tf": 'variable "group_name" { type = string }\n',
+            "terraform.tfvars": 'group_name = "before" # keep this comment\n',
+            "unrelated.tf": 'resource "terraform_data" "keep" { input = "unchanged" }\n',
+            "README.md": "Keep this file byte-for-byte.\n",
+        })
+        self.claim.record.clear()
+        self.storage.read_blob.return_value = None
+        self.item.fields["System.Description"] = work_request(
+            target_directory=".", operation="update", target_modules=["group"],
+            requirements="Change only the group name to after.",
+        ).model_dump_json()
+        self.message.fingerprint = self.item.fingerprint(
+            self.settings.request_field, self.settings.policy_revision
+        )
+        self.planner.compose.return_value = plan(modules=[ModuleSelection(
+            name="group", module_path="modules/group",
+            inputs=[Assignment(name="name", value_json='"after"')],
+        )])
+        original_main = github.blobs[github.trees["seed"][0]["sha"]]
+        self.agent.process(self.message)
+        result = {
+            entry["path"]: github.blobs[entry["sha"]]
+            for entry in github.trees[github.commits[self.claim.record["Head"]]["tree"]["sha"]]
+        }
+        self.assertEqual(result["main.tf"], original_main)
+        self.assertEqual(result["terraform.tfvars"], b'group_name = "after" # keep this comment\n')
+        self.assertEqual(result["unrelated.tf"], b'resource "terraform_data" "keep" { input = "unchanged" }\n')
+        self.assertEqual(result["README.md"], b"Keep this file byte-for-byte.\n")
+        self.assertEqual(github.branches["main"], "base")
+        self.assertEqual(self.boards.finish.call_args.args[2], "PR created")
+        self.assertEqual(
+            self.planner.compose.call_args.args[3]["group"]["inputs"]["name"]["expression"], '"before"'
+        )
+
     def test_explicit_missing_module_stops_before_model_and_publisher(self):
         self.item.fields["System.Description"] = work_request(
             required_module_paths=["modules/not-available"]
@@ -740,6 +938,34 @@ class AgentWorkflowTests(unittest.TestCase):
         self.publisher.publish.assert_not_called()
         self.assertEqual(self.boards.finish.call_args.args[2], "Blocked")
         self.assertIn("Module not available", self.boards.finish.call_args.args[3])
+
+    def test_explicit_naming_requirement_stops_before_pin_model_and_publication(self):
+        self.item.fields["System.Description"] = work_request(
+            required_module_paths=["modules/naming"]
+        ).model_dump_json()
+        self.message.fingerprint = self.item.fingerprint(
+            self.settings.request_field, self.settings.policy_revision
+        )
+        with patch.object(self.agent, "_module_commit") as pin:
+            self.agent.process(self.message)
+        pin.assert_not_called()
+        self.planner.compose.assert_not_called()
+        self.publisher.publish.assert_not_called()
+        self.assertEqual(self.boards.finish.call_args.args[2], "Needs information")
+        self.assertIn("naming inputs", self.boards.finish.call_args.args[3])
+
+    def test_cached_composition_cannot_publish_a_standalone_naming_module(self):
+        composition = plan()
+        composition.modules.append(ModuleSelection(
+            name="names", module_path="modules/naming", inputs=[],
+        ))
+        self.storage.read_blob.return_value = composition.model_dump_json().encode()
+        self.agent.process(self.message)
+        self.planner.compose.assert_not_called()
+        self.publisher.publish.assert_not_called()
+        self.storage.write_blob.assert_not_called()
+        self.assertEqual(self.boards.finish.call_args.args[2], "Needs information")
+        self.assertIn("naming inputs", self.boards.finish.call_args.args[3])
 
     def test_repository_access_failure_is_failed_not_missing_module(self):
         with patch.object(Agent, "_catalog", side_effect=IntegrationError("GitHub returned HTTP 404.")):
@@ -782,11 +1008,163 @@ class AgentWorkflowTests(unittest.TestCase):
         self.planner.compose.assert_called_once()
         self.assertEqual(self.claim.record["ModuleCommit"], COMMIT)
         plan_blob_key = self.storage.write_blob.call_args.args[0]
-        self.assertTrue(plan_blob_key.endswith(f"/{self.message.fingerprint}/{COMMIT}.json"))
+        self.assertTrue(plan_blob_key.endswith(f"/{self.message.fingerprint}/base/{COMMIT}.json"))
         first, retry = self.publisher.publish.call_args_list
-        self.assertEqual(first.kwargs["content"], retry.kwargs["content"])
-        self.assertIn(f"?ref={COMMIT}", retry.kwargs["content"])
+        self.assertEqual(first.kwargs["files"], retry.kwargs["files"])
+        self.assertIn(f"?ref={COMMIT}", retry.kwargs["files"]["main.tf"])
         self.assertEqual(self.boards.finish.call_args.args[2], "PR created")
+
+
+class WorkspaceUpdateTests(unittest.TestCase):
+    """Keep edits scoped to authorized module inputs and their actual variables."""
+
+    def setUp(self):
+        self.files = {
+            "main.tf": (
+                '# Preserve the module and its comments.\nmodule "group-one" {\n'
+                f'  source = "{module_source("modules/group", COMMIT)}"\n'
+                '  name = var.group_name # keep this\n'
+                '  location = "uksouth"\n'
+                '  tags = var.group_tags\n}\n'
+            ),
+            "variables.tf": (
+                'variable "group_name" {\n  type = string\n'
+                '  validation {\n    condition = length(var.group_name) > 0\n'
+                '    error_message = "Required"\n  }\n}\n'
+                'variable "group_tags" { type = map(string) }\n'
+            ),
+            "terraform.tfvars": (
+                '# Keep existing values and comments.\n'
+                'group_name = "before" # keep this too\n'
+                'group_tags = { environment = "dev", owner = "existing", cost = "keep" }\n'
+            ),
+            "unrelated.tf": 'resource "terraform_data" "keep" { input = "unchanged" }\n',
+        }
+        self.request = work_request(operation="update", target_modules=["group-one"])
+
+    def render_patch(self, **inputs):
+        return render(
+            42, self.request,
+            plan(
+                modules=[ModuleSelection(
+                    name="group-one", module_path="modules/group",
+                    inputs=[Assignment(name=name, value_json=json.dumps(value)) for name, value in inputs.items()],
+                )],
+                coverage=[Coverage(capability="resource-group", module_names=["group-one"])],
+            ),
+            catalog(), PROFILE, Workspace(self.files),
+        )
+
+    def test_update_reuses_the_existing_variable_and_preserves_every_other_byte(self):
+        original = dict(self.files)
+        for bom, newline in (("", "\n"), ("\ufeff", "\r\n")):
+            with self.subTest(bom=bool(bom), newline=repr(newline)):
+                self.files = {name: bom + content.replace("\n", newline) for name, content in original.items()}
+                result = self.render_patch(name="after")
+                self.assertEqual(result, {
+                    "terraform.tfvars": self.files["terraform.tfvars"].replace('"before"', '"after"'),
+                })
+
+    def test_literal_input_is_replaced_by_a_matching_new_variable(self):
+        self.files["main.tf"] = self.files["main.tf"].replace("var.group_name", '"before"')
+        result = self.render_patch(name="after")
+        self.assertIn("name = var.group-one_name # keep this", result["main.tf"])
+        self.assertTrue(result["variables.tf"].startswith(self.files["variables.tf"]))
+        self.assertIn('variable "group-one_name"', result["variables.tf"])
+        self.assertTrue(result["terraform.tfvars"].startswith(self.files["terraform.tfvars"]))
+        self.assertIn('group-one_name = "after"', result["terraform.tfvars"])
+        self.assertNotIn("unrelated.tf", result)
+
+    def test_object_patch_preserves_unspecified_map_entries(self):
+        result = self.render_patch(tags={"owner": "new"})
+        self.assertNotIn("main.tf", result)
+        tags = hcl2.loads(result["terraform.tfvars"], serialization_options=SerializationOptions(
+            strip_string_quotes=True, explicit_blocks=False, with_comments=False, preserve_heredocs=False,
+        ))["group_tags"]
+        self.assertEqual(tags, {"environment": "dev", "owner": "new", "cost": "keep"})
+        result = self.render_patch(tags={"cost": {"$remove": True}})
+        self.assertNotIn("cost", result["terraform.tfvars"])
+        self.assertIn('owner', result["terraform.tfvars"])
+        with self.assertRaisesRegex(RejectedRequest, "profile tags cannot be removed"):
+            self.render_patch(tags={"environment": {"$remove": True}})
+        with self.assertRaisesRegex(RejectedRequest, "does not exist"):
+            self.render_patch(tags={"missing": {"$remove": True}})
+
+    def test_effective_auto_tfvars_value_is_updated_without_changing_lower_precedence(self):
+        self.files["z.auto.tfvars"] = 'group_name = "effective"\n'
+        result = self.render_patch(name="after")
+        self.assertEqual(result, {"z.auto.tfvars": 'group_name = "after"\n'})
+        context = Workspace(self.files).context(["group-one"], catalog())
+        self.assertEqual(context["group-one"]["inputs"]["name"]["expression"], '"effective"')
+
+    def test_shared_variable_cannot_change_unrelated_code_indirectly(self):
+        self.files["unrelated.tf"] += 'output "shared" { value = var.group_name }\n'
+        with self.assertRaisesRegex(RejectedRequest, "shared"):
+            self.render_patch(name="after")
+
+    def test_expression_backed_object_cannot_be_silently_stringified_or_replaced(self):
+        for expression in (
+            'merge({ owner = "old" }, var.extra)', '{ owner = var.owner }',
+            '{ owner = 1 + 2 }', '{ (1 + 2) = "value" }',
+        ):
+            with self.subTest(expression=expression):
+                self.files["terraform.tfvars"] = f'group_name = "before"\ngroup_tags = {expression}\n'
+                with self.assertRaisesRegex(RejectedRequest, "cannot be merged safely"):
+                    self.render_patch(tags={"owner": "new"})
+
+    def test_sensitive_values_are_redacted_from_model_context(self):
+        self.files["variables.tf"] += 'variable "private_value" {\n  type = string\n  sensitive = true\n}\n'
+        self.files["main.tf"] = self.files["main.tf"].replace("var.group_name", "var.private_value")
+        self.files["terraform.tfvars"] += 'private_value = "test-only-private-value"\n'
+        context = Workspace(self.files).context(["group-one"], catalog())
+        self.assertEqual(context["group-one"]["inputs"]["name"], {"redacted": True})
+        self.assertNotIn("test-only-private-value", json.dumps(context))
+        schemas = catalog()
+        schemas.modules["modules/group"].variables["tags"].sensitive = True
+        self.assertEqual(
+            Workspace(self.files).context(["group-one"], schemas)["group-one"]["inputs"]["tags"],
+            {"redacted": True},
+        )
+
+    def test_missing_targets_sources_and_unrequested_modules_are_rejected(self):
+        workspace = Workspace(self.files)
+        self.assertEqual(workspace.target_commit(["group-one"]), COMMIT)
+        with self.assertRaisesRegex(RejectedRequest, "does not exist"):
+            workspace.target_commit(["typo"])
+        with self.assertRaisesRegex(RejectedRequest, "exactly"):
+            render(42, self.request, plan(), catalog(), PROFILE, workspace)
+        self.files["main.tf"] = self.files["main.tf"].replace(COMMIT, "main")
+        with self.assertRaisesRegex(RejectedRequest, "full-commit"):
+            Workspace(self.files).target_commit(["group-one"])
+
+    def test_dependency_changes_remove_old_edges_before_checking_for_cycles(self):
+        self.files["main.tf"] += (
+            '\nmodule "other" {\n'
+            f'  source = "{module_source("modules/group", COMMIT)}"\n'
+            '  name = module.group-one.id\n  location = "uksouth"\n}\n'
+        )
+        self.request.target_modules.append("other")
+        result = render(
+            42, self.request,
+            plan(
+                modules=[
+                    ModuleSelection(
+                        name="group-one", module_path="modules/group",
+                        inputs=[Assignment(name="name", value_json=json.dumps({
+                            "$module_output": {"module": "other", "output": "id"}
+                        }))],
+                    ),
+                    ModuleSelection(
+                        name="other", module_path="modules/group",
+                        inputs=[Assignment(name="name", value_json='"independent"')],
+                    ),
+                ],
+                coverage=[Coverage(capability="resource-group", module_names=["group-one", "other"])],
+            ),
+            catalog(), PROFILE, Workspace(self.files),
+        )
+        self.assertIn("name = module.other.id", result["main.tf"])
+        self.assertIn("name = var.other_name", result["main.tf"])
 
 
 class Entity(dict):

@@ -21,8 +21,9 @@ from .errors import IntegrationError, RejectedRequest
 from .github import GitHub, Publisher
 from .models import GenerationPlan, QueueMessage, parse_request
 from .planner import Planner
-from .render import render
+from .render import check_root_module_paths, render
 from .storage import Claim, Storage
+from .workspace import Workspace
 
 LOG = logging.getLogger(__name__)
 
@@ -54,23 +55,31 @@ class Agent:
             if self.storage.schedule(message):
                 LOG.info("Queued task %s request %s.", item.id, message.fingerprint[:12])
 
-    def _module_commit(self, claim: Claim) -> str:
-        """Pin an explicit commit or the current branch head to this request.
+    def _module_commit(self, claim: Claim, existing_commit: str | None = None) -> str:
+        """Pin a create revision, or preserve an update's existing module revision.
 
         Checkpoint before indexing or model calls. The request fingerprint marks
         which saved SHA belongs to this snapshot, so retries reuse it while an
-        edited/new request resolves the branch again. Corrupt saved pins fail
+        edited/new create request resolves the branch again. Input updates retain
+        their existing full SHA rather than silently upgrading modules. Corrupt saved pins fail
         rather than silently drifting to a newer main commit.
         """
         fingerprint = claim.message.fingerprint
+        if existing_commit is not None and self.settings.module_commit not in (None, existing_commit):
+            raise RejectedRequest(
+                "The update targets use a different commit from the administrator's MODULE_COMMIT pin.",
+                "Needs information",
+            )
         if claim.record.get("ModuleFingerprint") == fingerprint:
             commit = claim.record.get("ModuleCommit")
             if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
                 raise IntegrationError("Persisted request module commit is invalid.")
             if self.settings.module_commit is not None and commit != self.settings.module_commit:
                 raise IntegrationError("Persisted request module commit differs from the configured pin.")
+            if existing_commit is not None and commit != existing_commit:
+                raise IntegrationError("Persisted request module commit differs from the existing Terraform.")
             return commit
-        commit = self.settings.module_commit
+        commit = existing_commit or self.settings.module_commit
         if commit is None:
             commit = self.catalog_github.branch_commit(MODULE_REPOSITORY, self.settings.module_branch)
         self.storage.checkpoint(claim, {
@@ -88,7 +97,7 @@ class Agent:
         paths; cached keys must remain inside the original selector scope.
         """
         paths = hashlib.sha256(json.dumps(self.settings.module_directories).encode()).hexdigest()
-        key = f"v1/catalog/{commit}/{paths}.json"
+        key = f"v3/catalog/{commit}/{paths}.json"
         cached = self.storage.read_blob(key)
         if cached is not None:
             try:
@@ -154,7 +163,20 @@ class Agent:
             raise RejectedRequest("The destination repository is not in the administrator allowlist.")
         if request.deployment_profile not in self.settings.profiles:
             raise RejectedRequest("The deployment profile is not configured.", "Needs information")
-        commit = self._module_commit(claim)
+        check_root_module_paths(request.required_module_paths)
+        snapshot = self.publisher.prepare(
+            task_id=message.task_id,
+            fingerprint=message.fingerprint,
+            repository=request.target_repository,
+            directory=request.target_directory,
+            base_branch=request.base_branch,
+            operation=request.operation,
+            previous=claim.record,
+            checkpoint=lambda values: self.storage.checkpoint(claim, values),
+        )
+        workspace = Workspace(snapshot.files) if request.operation == "update" else None
+        existing_commit = workspace.target_commit(request.target_modules) if workspace else None
+        commit = self._module_commit(claim, existing_commit)
         catalog = self._catalog(commit)
         # Explicit missing paths can be reported without spending a model request.
         missing = set(request.required_module_paths) - catalog.modules.keys()
@@ -166,8 +188,8 @@ class Agent:
         profile = self.settings.profiles[request.deployment_profile]
         # Snapshot-keyed plans keep retry output stable even if the model varies.
         plan_key = (
-            f"v2/requests/{self.storage.partition}/{message.task_id}/"
-            f"{message.fingerprint}/{commit}.json"
+            f"v3/requests/{self.storage.partition}/{message.task_id}/"
+            f"{message.fingerprint}/{snapshot.head}/{commit}.json"
         )
         cached = self.storage.read_blob(plan_key)
         if cached is not None:
@@ -176,8 +198,9 @@ class Agent:
             except ValidationError as error:
                 raise IntegrationError("Persisted module composition is invalid.") from error
         else:
-            plan = self.planner.compose(request, catalog, profile)
-        content = render(message.task_id, request, plan, catalog, profile)
+            context = workspace.context(request.target_modules, catalog) if workspace else None
+            plan = self.planner.compose(request, catalog, profile, context)
+        files = render(message.task_id, request, plan, catalog, profile, workspace)
         if cached is None:
             self.storage.write_blob(plan_key, plan.model_dump_json().encode())
         # Avoid publishing work already known to be superseded after model latency.
@@ -191,10 +214,8 @@ class Agent:
         publication = self.publisher.publish(
             task_id=message.task_id,
             fingerprint=message.fingerprint,
-            repository=request.target_repository,
-            directory=request.target_directory,
-            base_branch=request.base_branch,
-            content=content,
+            snapshot=snapshot,
+            files=files,
             previous=claim.record,
             checkpoint=lambda values: self.storage.checkpoint(claim, values),
         )

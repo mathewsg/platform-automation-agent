@@ -70,7 +70,7 @@ The AI proposes a structured module composition. Deterministic application code 
 - Standard Functions and Storage Queue handle bounded processing stages. Table Storage records progress and per-task ownership; application code handles recovery and idempotency, including reconciliation of interrupted publication.
 - Queue retries are bounded, with poison-queue handling and actionable failure reporting to Boards. Duplicate delivery must not create duplicate branches or PRs.
 - Timer polling is the proposed first release: it avoids a public inbound webhook and keeps setup smaller. Service hooks can be added later if near-real-time triggering is required.
-- A module catalog is derived from actual Terraform definitions at the request's pinned commit, not from model knowledge or similarity search alone. By default, new requests resolve the latest `main` head; an explicit commit override remains available.
+- A module catalog is derived from actual Terraform definitions at the request's pinned commit, not from model knowledge or similarity search alone. New stacks resolve the latest `main` head by default; input updates retain their existing module pin. An explicit administrator commit override remains available and enforced.
 - The app finishes after publishing the PR and its Boards link. It does not wait for CI, decide validation outcomes, or execute Terraform; destination repository workflows own that lifecycle.
 - No UI, vector database, multi-agent framework, API Management, or Service Bus is required for the initial scope.
 
@@ -84,7 +84,8 @@ Use custom fields where the Azure DevOps process allows them; otherwise use a do
 | --- | --- |
 | Target repository | Required GitHub owner/repository, checked against an administrator-managed allowlist and App installation access |
 | Base branch | Required, or an explicitly configured repository default |
-| Target directory | Required relative directory; reject traversal, symlinks, and protected paths |
+| Target directory | Optional; repository root by default, or an explicit safe relative directory |
+| Operation / update targets | `create` by default; `update` explicitly lists existing module labels and describes the requested input changes |
 | Deployment profile | Approved environment, subscription, region, naming/tags, provider and backend configuration |
 | Infrastructure request | Resources/capabilities, sizing, dependencies, and module input values |
 | Ready signal | Explicit tag or automation field that authorizes processing |
@@ -103,14 +104,14 @@ An unreadable repository produces an access/configuration error, not a "module u
 
 ## 4. Module-only enforcement
 
-1. A platform owner configures the module repository branch (default `main`) or an optional explicit commit override. For every new request fingerprint, resolve and checkpoint the full SHA before indexing/model calls. Retries retain that pin. Branch tracking automatically trusts merged commits, so protect/review `main`; tasks cannot select arbitrary revisions.
+1. A platform owner configures the module repository branch (default `main`) or optional commit override. Creation resolves/checkpoints that SHA before indexing/model calls. Input updates retain the selected modules' existing full commit without implicit upgrades; an explicit administrator pin must agree. Retries retain the chosen pin. Protect/review the tracked branch.
 2. Build the catalog from administrator-selected directories or trailing `/*` selectors, variables, types, defaults, validation rules, outputs, and provider requirements at that resolved commit. Wildcards discover immediate child modules with Terraform definitions, exclude hidden/example/test folders, and fail if unmatched. Exact selectors remain supported. Catalog entries and generated sources use concrete paths and the request's immutable SHA, never floating branch/wildcard sources.
 3. Give the model relevant schemas and request a structured composition: module identifiers, typed inputs, and output references checked against the catalog. Do not accept arbitrary raw HCL from the model.
 4. Verify that every requested capability and workload dependency can be implemented with available modules. Ambiguous matches require clarification.
 5. Construct module sources in application code. Every generated source must resolve to an approved directory in the approved repository at the approved full commit SHA.
-6. Render only approved root composition/configuration as readable `.tf` HCL. The renderer exposes no mechanism for the model to emit direct resource/data/provisioner blocks, arbitrary scripts, alternative module sources, or arbitrary HCL. Literal strings/keys are safely escaped, and typed output expressions are built only from declared catalog outputs. On regeneration, ownership/hash-verified legacy JSON output is replaced atomically instead of leaving duplicate configurations.
-7. Treat dependencies inside approved platform modules as their implementation, not as generated code. Do not traverse or restrict their sources: local paths, other Git repositories, and Terraform Registry modules are allowed. Platform-module maintainers and GitHub workflows own their review and validation.
-8. Use a dedicated destination directory with no unrelated Terraform files, or update the same task's managed file. Existing hand-written stack editing is outside the first version. GitHub owns generated-code compatibility/policy checks; never rewrite unrelated infrastructure to make checks pass.
+6. Render new stacks as matching native `main.tf`, `variables.tf`, and `terraform.tfvars`, using declared `var.<name>` references for configurable values and native expressions for module outputs. Sources/version constraints stay constants. The model cannot emit direct resource/data/provisioner blocks, scripts, alternative sources, or arbitrary HCL. Literal strings/keys are safely escaped. Regeneration atomically migrates ownership/hash-verified old task output.
+7. Treat dependencies inside approved platform modules as their implementation, not as generated code. Do not traverse or restrict their sources: local paths, other Git repositories, and Terraform Registry modules are allowed. Resource modules handle naming internally: exclude `modules/naming` from selectable/generated root calls while preserving resource-module naming inputs and internal dependencies. Platform-module maintainers and GitHub workflows own their review and validation.
+8. Default to the repository root unless the task supplies a directory. Creation does not overwrite unrelated Terraform. Explicit update tasks may modify inputs on named, existing approved-module calls in both agent-generated and hand-written HCL, preserving module addresses, sources, existing variable bindings, comments, unrelated resources/files, and backend/provider settings. Reuse effective tfvars assignments; parameterize changed literals consistently. Reject ambiguous/shared-variable or unsupported rewrites rather than silently broadening scope.
 9. Keep module-availability and publishing-authorization checks in the app before any branch or PR is created. These are request/catalog guardrails, not generated-code validation.
 
 Resource blocks inside the approved modules are expected; the restriction is on composing workloads exclusively from those approved modules rather than generating replacement resources.
@@ -188,6 +189,8 @@ Implementation approval does not by itself authorize Azure provisioning or paid 
 ## 8. Acceptance criteria
 
 - A supported task creates exactly one automation branch and PR in the task's approved target repository, containing native `.tf` HCL with every workload module source pinned to the approved repository commit.
+- New stacks default to root and contain matching variable declarations, tfvars values, and `var.<name>` references; an explicit task directory overrides the default.
+- Explicit existing-module input updates preserve unrelated hand-written/agent code and variable bindings, retain module versions, and publish the atomic file set without overwriting concurrent changes.
 - A missing module blocks the task with a precise explanation and creates no code, branch, or PR.
 - Missing inputs and inaccessible repositories receive distinct, accurate statuses.
 - Platform modules may depend on external repositories or registries without blocking catalog approval. Generated module calls remain pinned to the approved platform repository; the controlled renderer cannot emit direct workload resources or arbitrary model-supplied HCL.

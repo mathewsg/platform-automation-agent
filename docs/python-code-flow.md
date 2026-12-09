@@ -22,7 +22,8 @@ Start with the entry point, follow the coordinator, and then read the component 
 | [catalog.py](../app/agent/catalog.py) | Resolve pinned module selectors and parse selected interfaces | `resolve_module_directories`, `build_catalog`, `module_source` |
 | [planner.py](../app/agent/planner.py) | Request a typed composition from Foundry, without giving it tools | `Planner.compose`, `INSTRUCTIONS` |
 | [render.py](../app/agent/render.py) | Enforce composition policy and construct native Terraform HCL | `render` |
-| [github.py](../app/agent/github.py) | Resolve module branch heads, authenticate Apps, and safely publish PRs | `GitHub.branch_commit`, `Publisher.publish`, `Publication` |
+| [workspace.py](../app/agent/workspace.py) | Inspect existing HCL and edit only authorized input/value spans | `Workspace.target_commit`, `Workspace.context`, `Workspace.apply` |
+| [github.py](../app/agent/github.py) | Pin target snapshots and atomically publish file sets through the GitHub PAT | `Publisher.prepare`, `Publisher.publish`, `RepositorySnapshot` |
 | [http.py](../app/agent/http.py) | Bound HTTP requests, classify failures, and consume JSON responses | `Http.request`, `json_object` |
 | [errors.py](../app/agent/errors.py) | Separate rejected requests from retryable/permanent integration failures | `RejectedRequest`, `IntegrationError` |
 | [test_agent.py](../tests/test_agent.py) | Test contracts, selector discovery/caching, catalog parsing, rendering, orchestration, and state ownership | Fixture builders and focused test groups |
@@ -49,11 +50,13 @@ Functions host
   |           -> Agent._process_owned()
   |                -> re-read task and parse WorkRequest
   |                -> enforce repository/profile selection
+  |                -> Publisher.prepare() -> pin/inspect target snapshot
+  |                -> for updates, inspect explicitly authorized module labels
   |                -> resolve/reuse module SHA and checkpoint it
   |                -> load/build approved Catalog
   |                -> check explicitly required modules
   |                -> load cached plan or Planner.compose()
-  |                -> render() -> native Terraform HCL
+  |                -> render() -> matching HCL files or scoped existing-file edits
   |                -> persist accepted composition
   |                -> re-read request for changes
   |                -> Publisher.publish()
@@ -74,7 +77,7 @@ After publication:
 
 ## 3. Startup: from tfvars to Python settings
 
-Python does **not** open the tfvars file.
+Python does **not** open the platform-deployment tfvars file. Workload tfvars are separate files read from the selected target-repository snapshot when preparing an explicit update.
 
 1. [Terraform configuration](../infra/function.tf) converts deployment variables into Function App settings and versioned Key Vault references.
 2. The Azure platform resolves the separate GitHub and Azure DevOps PAT references using the Function App's configured managed identity.
@@ -99,7 +102,7 @@ Two hashes identify the work:
 
 Task revision numbers, comments, and tags are not fingerprint inputs. Therefore the agent's own comment/tag updates do not manufacture a new request. Because raw request text is used, editing its formatting can still change its fingerprint.
 
-The latest branch SHA is checkpointed separately, not continuously added to the fingerprint. This keeps retries attached to the original snapshot when `main` changes. New task IDs or edited request text select the current head; requeueing identical text keeps its existing module pin.
+The module SHA is checkpointed separately, not continuously added to the fingerprint. Creation retries keep their original snapshot when `main` moves; new/edited creation requests select the current head. Input updates preserve their selected modules' existing full pin. The target-repository source head is pinned independently before composition.
 
 The queue message contains only:
 
@@ -139,7 +142,9 @@ Useful record fields:
 | `Repository`, `Directory`, `Branch` | Identify the publication location across retries/changed requests |
 | `Head` | Last checkpointed branch head |
 | `PendingCommit` | Commit intended for a reference update whose result might be unknown |
-| `ContentHash` | SHA-256 of the agent-managed file, used to detect external edits |
+| `SourceFingerprint`, `SourceHead`, `SourceApproved` | Pin and preflight the original target-repository snapshot; retries do not recompose against moved files |
+| `FileHashes`, `ContentHash` | Per-file SHA-256 ownership proofs and a hash of the published file set; legacy single-file hashes remain usable for migration |
+| `PublicationOperation` | Distinguish generated-stack ownership from permission to patch existing hand-written code |
 | `PullRequestUrl` | Link saved after PR creation/reconciliation |
 
 New fingerprints preserve publication evidence so the task's open PR can be reused. Do not edit these proofs manually to bypass human-change protection.
@@ -162,9 +167,11 @@ The coordinator then checks:
 
 1. The target repository is on the administrator allowlist.
 2. The requested deployment profile exists.
-3. Resolve the configured branch to its latest full SHA, or use the optional explicit commit override, and persist the request's pin.
-4. The catalog matches that pinned snapshot and the configured directory selectors.
-5. Every explicitly named `required_module_paths` entry exists in that catalog.
+3. Explicit module requirements do not include `modules/naming`; resource modules handle naming internally. Such a requirement receives `Needs information` before pinning or calling the model.
+4. `target_directory` defaults to `"."`; explicit paths remain relative and protected. `operation` defaults to `create`; `update` requires unique, explicit `target_modules`.
+5. Pin/inspect the target repository through `Publisher.prepare`. Creation requires empty or task-owned Terraform files. Updates parse the existing native HCL and verify their selected module sources.
+6. For creation, resolve the configured branch/commit. For input updates, retain the existing targets' full module SHA; reject mixed commits or disagreement with an explicit administrator pin.
+7. The catalog matches that pinned snapshot and configured selectors, and every explicit `required_module_paths` entry exists.
 
 An explicit missing path stops processing **before a model call or branch creation**. A repository access/configuration failure instead becomes `Failed`; it must not be reported as proof that a module is missing.
 
@@ -173,12 +180,12 @@ An explicit missing path stops processing **before a model call or branch creati
 `Agent._catalog` uses this immutable artifact-key shape:
 
 ```text
-v1/catalog/<resolved-commit>/<hash-of-configured-selectors>.json
+v3/catalog/<resolved-commit>/<hash-of-configured-selectors>.json
 ```
 
-Before catalog loading, `Agent._module_commit` reuses a saved SHA only when `ModuleFingerprint` matches the current request. Otherwise it uses the optional `module_commit` override or calls `GitHub.branch_commit` for `module_branch` (default `main`) and checkpoints the resulting SHA. An invalid saved pin or inaccessible branch fails explicitly rather than falling back to another revision. Branch tracking automatically trusts newly merged changes; protect the source branch accordingly.
+Before catalog loading, `Agent._module_commit` reuses a saved SHA only when `ModuleFingerprint` matches the current request. Creation otherwise uses the optional `module_commit` override or calls `GitHub.branch_commit` for `module_branch` (default `main`). Input updates keep their existing full SHA, with an explicit administrator pin still enforced. The result is checkpointed. Invalid/inconsistent saved pins fail explicitly. Branch tracking for new stacks automatically trusts newly merged changes; protect that branch accordingly.
 
-A cached catalog must deserialize, match the request's resolved commit, and contain only concrete module paths permitted by the configured selectors. Every exact path must be present, and every wildcard must match. Corrupt/mismatched artifacts fail rather than silently switching revisions.
+A cached catalog must deserialize, match the request's resolved commit, and contain only concrete module paths permitted by configured selectors. Every selector must match. Corrupt/mismatched artifacts fail rather than silently switching revisions. The v3 namespace also rebuilds catalogs with variable-sensitivity metadata for safe update context; the internal naming helper remains excluded.
 
 On a cache miss, `build_catalog`:
 
@@ -186,10 +193,12 @@ On a cache miss, `build_catalog`:
 2. Checks compressed/uncompressed size, repository paths, links, and indexed-file sizes.
 3. Reads relevant archive members into memory without extracting files onto disk.
 4. Finds directories with their own `.tf`/`.tf.json` files and resolves configured exact paths or terminal `/*` selectors against those paths, then parses each selected directory.
-5. Extracts variable names/types/defaults/validation metadata, output names, and parsed Terraform configuration metadata.
+5. Extracts variable names/types/defaults/validation/sensitivity metadata, output names, and parsed Terraform configuration metadata.
 6. Adds bounded README context and returns the selectable module catalog.
 
 `module_directories = ["modules/*"]` selects only immediate child directories containing Terraform definitions at that pinned commit. Wildcards are not recursive: `modules/group/internal` is not selected by `modules/*`. Automatic discovery excludes hidden path components and components named `example`, `examples`, `test`, or `tests`, case-insensitively. These exclusions concern wildcard discovery; exact administrator-selected directories retain their existing behavior.
+
+The exact path `modules/naming` is additionally excluded from wildcard discovery and rejected as an explicit selector. It remains usable inside resource modules; declared naming inputs on those resource modules are indexed normally. No other module path or naming-related input is excluded.
 
 `resolve_module_directories` validates each selector, expands matches, deduplicates overlaps, and sorts the final concrete paths for repeatable catalogs. Each wildcard must match even if another selector succeeds; otherwise an incorrect pattern could silently omit modules. Embedded/recursive glob syntax is rejected.
 
@@ -204,21 +213,23 @@ The shared `module_source` constructor produces the approved Git source and full
 The composition artifact key is:
 
 ```text
-v2/requests/<table-partition>/<task-id>/<request-fingerprint>/<module-commit>.json
+v3/requests/<table-partition>/<task-id>/<request-fingerprint>/<target-source-head>/<module-commit>.json
 ```
 
-A successful composition is keyed by both request and resolved module SHA; reusing it avoids another model call and makes retry output repeatable. Otherwise `Planner.compose` sends the request, selected profile, and catalog to the Azure OpenAI v1 Responses endpoint:
+A successful composition is keyed by request, target-repository source head, and module SHA. Reusing it avoids another model call and keeps retries tied to the same immutable code. Otherwise `Planner.compose` sends the request, profile, catalog, and optional bounded target-module context to the Azure OpenAI v1 Responses endpoint:
 
 - Managed identity authenticates inference.
 - `GenerationPlan` supplies the strict output JSON schema.
 - Instructions treat task/README content as data, not authority.
 - No repository-writing tools are exposed.
 - Conversation storage is disabled.
+- For updates, declared sensitive inputs/variables are redacted. Model inputs describe current values but cannot authorize extra file or module changes.
 
 The answer describes module instances, input assignments, capability coverage, unavailable capabilities, and any clarification needed. It is **not HCL or a Terraform execution plan**.
 
 `render` then checks:
 
+- Neither selected nor explicitly required root paths include `modules/naming`, even for cached compositions or legacy catalogs. It rejects rather than silently dropping a call that other inputs might reference.
 - Every requested capability maps to existing selected instance names.
 - Selected/explicitly required module paths are in the approved catalog.
 - Inputs are declared, not duplicated, and do not replace module metaparameters such as `source` or `providers`.
@@ -240,7 +251,13 @@ This is an illustrative instance/output pair. The renderer must find the real na
 
 Ordinary `${` and `%{` sequences are escaped so model-supplied strings stay literal. String/control-character escapes use HCL syntax, object keys are safely encoded, and dynamic attribute/output names must be HCL identifiers.
 
-The resulting `agent-task-123.tf` contains only application-constructed `terraform`, `provider`, and `module` blocks. There is no model-controlled root for resources, data sources, provisioners, or scripts. The accepted composition is persisted as internal JSON **after rendering succeeds and before publication**; that cache format does not determine the published file format.
+Creation emits `main.tf`, `variables.tf`, and `terraform.tfvars` with matching names. Configurable literals use `var.<name>`; references stay expressions and are never placed in tfvars. Primitive root types follow their literal values; containers use `any` so heterogeneous values retain their types and platform modules enforce the full constraints. Provider subscription is parameterized too; sources and version constraints stay constants as required by Terraform.
+
+`Workspace` uses HCL parse-tree source positions for updates, not whole-file reconstruction or arbitrary model-written HCL. Selected module labels/sources stay unchanged. Only requested input expressions and their effective tfvars assignments are replaced. Existing variable names are reused when exclusive to that input; shared variables require clarification. Literal inputs receive matching declarations/values/references. Object patches merge literal existing entries, with an explicit `{"$remove": true}` entry marker for requested deletions; it is consumed internally, rejected elsewhere, and cannot remove required profile tags. Lists are replacements. Unsupported computed objects reject rather than silently dropping data. Existing module dependencies are retained except those in replaced inputs before new edges are checked.
+
+Terraform's autoload order determines the effective assignment: `terraform.tfvars`, then lexical `*.auto.tfvars`. Only the effective value is edited. Module/variable declarations, comments, backend/provider settings, unrelated resources, files, and unchanged inputs survive. No module creation/deletion, source upgrade, or arbitrary resource/provider/backend edit is exposed by update mode. Selected modules must share a full approved-repository commit; JSON Terraform requires conversion before updates.
+
+The accepted composition is persisted as internal JSON **after rendering succeeds and before publication**; that cache format does not determine the published files. Creation exposes no root for model-written resources, data sources, provisioners, or scripts; updates preserve existing unrelated blocks without giving the model permission to edit them.
 
 These checks are construction/request guardrails. They do not execute variable validation expressions, providers, module scripts, Terraform validation, or a plan.
 
@@ -254,28 +271,28 @@ Terraform reads the local token file named in tfvars and writes it through a Key
 
 The shared credential necessarily has Contents/Pull requests write permissions across its selected repositories, including the module repository. The reader guard is an application restriction, not a narrower GitHub identity; token/branch protection is therefore important.
 
-`Publisher.publish` follows this sequence:
+`Publisher.prepare` and `Publisher.publish` follow this sequence:
 
 1. Resolve the requested base branch, or the actual repository default.
 2. Reuse the task's existing open automation PR/branch when known; otherwise use `automation/ado-123-<fingerprint-prefix>`.
-3. Read the branch commit/tree and inspect the destination.
-4. Reject symlinks/submodules, unrelated Terraform files, and unrecognized branch/file changes.
-5. Checkpoint repository, directory, branch, and current head.
-6. Create the branch if absent, construct a Git tree containing the managed HCL file change, and create its commit. If the task previously published JSON, remove only its ownership/hash-verified legacy file in that same tree update; both formats are never deliberately left active together.
+3. Before composition, pin `SourceHead` and inspect immediate Terraform files in the requested directory (root by default). Nested stacks are independent. Bound file count/size and reject unsafe encodings, symlinks, and submodules.
+4. Creation rejects unowned or externally changed Terraform. Update mode authorizes only the selected module/input patches against that immutable snapshot.
+5. After composition, re-read the branch and reject concurrent changes. Checkpoint publication location/head.
+6. Create the branch if absent and one Git tree/commit for every changed file. Creation can remove an ownership/hash-verified task-owned `.tf` or `.tf.json` while adding the three-file layout atomically. Updates preserve every unrelated tree entry and existing file modes.
 7. Persist `PendingCommit` **before** moving the branch reference.
-8. Update the reference with `force: false`, then checkpoint the new head/content hash and clear the pending marker.
+8. Update the reference with `force: false`, then checkpoint the new head, per-file hashes, aggregate content hash, and operation; clear the pending marker.
 9. Find the task-marked PR, create a draft if absent, or update the existing PR body/fingerprint.
 10. Return `Publication` with link and integrity proofs.
 
-The dedicated target directory rule is structural: this version does not merge generated configuration into existing hand-written stacks. Repository-wide Terraform compatibility is GitHub's responsibility.
+Creation remains a standalone stack rather than an unrestricted merge. Explicit update requests may patch both previous agent output and hand-written native HCL. Repository-wide compatibility remains GitHub's responsibility.
 
-Legacy migration requires matching repository/directory proofs as well as the saved content hash. If both task formats already exist or a human changed the legacy file, publication stops before mutation. The normal pending-commit recovery also covers a lost response after the atomic JSON-to-HCL ref update.
+Legacy migration requires matching repository/directory proofs and the old content hash. If both old task formats exist or a human changed the file, publication stops before mutation. Pending-commit recovery covers the entire atomic file set, including legacy deletion. Updating a hand-written file does not grant later creation permission to rewrite that stack wholesale.
 
 ### Why the pending commit matters
 
 GitHub may move a branch successfully while the response is lost. Retrying as though nothing happened risks duplicate or conflicting writes.
 
-The retry instead compares the current commit with known `Head`/`PendingCommit` evidence, the request marker, and exact rendered bytes. It can accept the already-completed mutation and continue to PR creation. A matching commit message alone is not sufficient proof.
+The retry instead compares the current commit with known `Head`/`PendingCommit` evidence, request marker, every rendered file's exact bytes, and any required deletions. The original source snapshot remains pinned even after a ref update succeeds. A matching commit message alone is not sufficient proof.
 
 Human branch/file changes are rejected rather than overwritten or force-pushed. An explicitly closed PR for the exact snapshot is not reopened automatically.
 
@@ -337,7 +354,7 @@ For diagnosis, follow the stage rather than treating every error as an AI issue:
 | No tasks are scheduled | `Boards.ready_items`, exact ready-tag matching, work-item type, DevOps PAT expiry/scopes, and the owner's project permissions |
 | Catalog approval fails | Approved SHA/directories, archive safety, and selected module interface parsing |
 | Needs information / Blocked | Request fields, declared inputs/outputs, coverage, and deployment profile |
-| Publisher refuses an update | Expected head/content proofs, human changes, dedicated directory, and existing PR disposition |
+| Publisher refuses an update | Explicit module labels/operation, source pin, shared variables, expected file/head proofs, concurrent changes, and PR disposition |
 | Repeated transient failures | `LastError`, task ID/fingerprint logs, queue delivery count, and owner/timestamp state |
 
 Keep configuration/token values and raw generated content out of logs. Pydantic schema-model explanations intentionally use comments rather than new class docstrings: class docstrings can alter the JSON schema supplied to Foundry.

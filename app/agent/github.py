@@ -8,6 +8,7 @@ Neither component merges PRs or checks GitHub validation results.
 
 import base64
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -17,6 +18,7 @@ import requests
 
 from .errors import IntegrationError, RejectedRequest
 from .http import Http, json_object
+from .models import WorkRequest
 
 API = "https://api.github.com"
 
@@ -112,14 +114,35 @@ class Publication:
     content_hash: str
 
 
+@dataclass(frozen=True)
+class RepositorySnapshot:
+    repository: str
+    directory: str
+    base: str
+    branch: str
+    head: str
+    operation: str
+    files: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _Target:
+    base: str
+    base_sha: str
+    branch: str
+    head: str
+    exists: bool
+    pull: dict[str, Any] | None
+
+
 class Publisher:
-    """Publish only an allowed task file while preserving the surrounding Git tree."""
+    """Publish a bounded file set while preserving the surrounding Git tree."""
 
     def __init__(self, github: GitHub, allowed_repositories: frozenset[str]) -> None:
         self.github = github
         self.allowed_repositories = allowed_repositories
 
-    def publish(
+    def _target(
         self,
         *,
         task_id: int,
@@ -127,20 +150,14 @@ class Publisher:
         repository: str,
         directory: str,
         base_branch: str | None,
-        content: str,
         previous: dict[str, Any],
-        checkpoint: Callable[[dict[str, Any]], None],
-    ) -> Publication:
-        """Create or update a task PR without force pushes or guessed ownership.
-
-        Reuse the task's open PR when possible; otherwise choose a deterministic
-        snapshot branch. Inspect paths and expected file/head hashes before
-        mutation. The checkpoint callback must persist state before irreversible
-        reference updates, enabling recovery when GitHub succeeds but its reply
-        is lost. A successful return means publication only, not validated code.
-        """
+    ) -> _Target:
         if repository.casefold() not in self.allowed_repositories:
             raise RejectedRequest("The destination repository is not in the administrator allowlist.")
+        try:
+            WorkRequest.directory(directory)
+        except ValueError as error:
+            raise RejectedRequest("The destination directory is unsafe.", "Needs information") from error
         metadata = self.github.get(repository)
         base = base_branch or metadata.get("default_branch")
         if not isinstance(base, str) or not base:
@@ -154,7 +171,6 @@ class Publisher:
                 params={"state": "open", "head": f"{repository.split('/')[0]}:{old_branch}", "per_page": 10},
             )
             old_pr = self._find_pr(response, marker)
-        # Changed requests reuse an open PR; fresh snapshots get reproducible names.
         branch = str(old_pr["head"]["ref"]) if old_pr else f"automation/ado-{task_id}-{fingerprint[:10]}"
         if old_pr and (
             previous.get("Directory") != directory or old_pr["base"]["ref"] != base
@@ -174,80 +190,198 @@ class Publisher:
         else:
             ref_response.close()
             head = base_sha
-        filename = f"{directory}/agent-task-{task_id}.tf"
-        legacy_filename = f"{filename}.json"
-        content_hash = hashlib.sha256(content.encode()).hexdigest()
-        commit_message = f"Generate Terraform for ADO {task_id}\n\nplatform-agent-request:{fingerprint}"
-        current_commit = self.github.get(repository, f"/git/commits/{head}")
-        current_tree = self.github.get(
-            repository, f"/git/trees/{current_commit['tree']['sha']}", params={"recursive": "1"}
-        )
-        if current_tree.get("truncated"):
+        return _Target(base, base_sha, branch, head, branch_exists, old_pr)
+
+    def _tree(self, repository: str, head: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        commit = self.github.get(repository, f"/git/commits/{head}")
+        tree = self.github.get(repository, f"/git/trees/{commit['tree']['sha']}", params={"recursive": "1"})
+        if tree.get("truncated"):
             raise RejectedRequest("Repository tree is too large to safely inspect the destination.", "Needs information")
-        # Path checks protect a standalone root without interpreting Terraform code.
-        current_file: dict[str, Any] | None = None
-        legacy_file: dict[str, Any] | None = None
-        for entry in current_tree.get("tree", []):
+        return commit, {str(entry["path"]): entry for entry in tree.get("tree", [])}
+
+    @staticmethod
+    def _path(directory: str, filename: str) -> str:
+        return filename if directory == "." else f"{directory}/{filename}"
+
+    @staticmethod
+    def _relative(directory: str, path: str) -> str | None:
+        prefix = "" if directory == "." else f"{directory}/"
+        if not path.startswith(prefix):
+            return None
+        filename = path[len(prefix):]
+        return filename if "/" not in filename else None
+
+    @staticmethod
+    def _terraform_file(filename: str) -> bool:
+        return not filename.startswith((".", "~")) and (
+            filename.endswith((".tf", ".tf.json", ".auto.tfvars", ".auto.tfvars.json"))
+            or filename in ("terraform.tfvars", "terraform.tfvars.json")
+        )
+
+    @staticmethod
+    def _owned(previous: dict[str, Any], repository: str, directory: str, task_id: int) -> dict[str, str]:
+        if previous.get("Repository", "").casefold() != repository.casefold() or previous.get("Directory") != directory:
+            return {}
+        if previous.get("PublicationOperation") == "update":
+            return {}
+        saved = previous.get("FileHashes")
+        if saved is not None:
+            try:
+                hashes = json.loads(saved)
+            except (TypeError, ValueError) as error:
+                raise IntegrationError("Persisted file ownership is invalid.") from error
+            if not isinstance(hashes, dict) or any(
+                not isinstance(name, str) or not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                for name, digest in hashes.items()
+            ):
+                raise IntegrationError("Persisted file ownership is invalid.")
+            return hashes
+        digest = previous.get("ContentHash")
+        if isinstance(digest, str):
+            return {f"agent-task-{task_id}.tf": digest, f"agent-task-{task_id}.tf.json": digest}
+        return {}
+
+    def prepare(
+        self,
+        *,
+        task_id: int,
+        fingerprint: str,
+        repository: str,
+        directory: str,
+        base_branch: str | None,
+        operation: str,
+        previous: dict[str, Any],
+        checkpoint: Callable[[dict[str, Any]], None],
+    ) -> RepositorySnapshot:
+        if operation not in ("create", "update"):
+            raise RejectedRequest("Unsupported Terraform operation.", "Needs information")
+        target = self._target(
+            task_id=task_id, fingerprint=fingerprint, repository=repository, directory=directory,
+            base_branch=base_branch, previous=previous,
+        )
+        if target.exists and target.head not in (
+            previous.get("Head"), previous.get("PendingCommit"), target.base_sha
+        ):
+            raise RejectedRequest("The automation branch has unrecognized or human changes. No files were overwritten.")
+        if previous.get("SourceFingerprint") == fingerprint:
+            head = previous.get("SourceHead")
+            if not isinstance(head, str) or not head:
+                raise IntegrationError("Persisted target-repository snapshot is invalid.")
+        else:
+            head = target.head
+            checkpoint({"SourceFingerprint": fingerprint, "SourceHead": head})
+        _, tree = self._tree(repository, head)
+        files: dict[str, str] = {}
+        total = 0
+        for entry in tree.values():
             path = str(entry["path"])
-            within = path == directory or path.startswith(f"{directory}/")
-            ancestor = directory.startswith(f"{path}/")
-            if (within or ancestor) and entry["mode"] in ("120000", "160000"):
+            filename = self._relative(directory, path)
+            ancestor = directory != "." and (directory == path or directory.startswith(f"{path}/"))
+            selected = filename is not None and self._terraform_file(filename)
+            if (selected or ancestor) and entry["mode"] in ("120000", "160000"):
                 raise RejectedRequest("Destination paths cannot contain symlinks or submodules.")
-            if within and path.endswith((".tf", ".tf.json")) and path not in (filename, legacy_filename):
-                raise RejectedRequest(
-                    "Use a dedicated Terraform directory without other Terraform files. Existing code will not be overwritten.",
-                    "Needs information",
-                )
-            if path == filename:
-                current_file = entry
-            elif path == legacy_filename:
-                legacy_file = entry
-        if current_file and legacy_file:
+            if not selected or filename is None:
+                continue
+            if len(files) >= 60 or entry.get("size", 0) > 256 * 1024:
+                raise RejectedRequest("The Terraform workspace exceeds the safe inspection limit.", "Needs information")
+            blob_content = self._blob_content(repository, str(entry["sha"]))
+            total += len(blob_content)
+            if len(blob_content) > 256 * 1024 or total > 512 * 1024:
+                raise RejectedRequest("The Terraform workspace exceeds the safe inspection limit.", "Needs information")
+            try:
+                files[filename] = blob_content.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise RejectedRequest(f"Terraform file {filename} must be UTF-8.", "Needs information") from error
+        old_names = (f"agent-task-{task_id}.tf", f"agent-task-{task_id}.tf.json")
+        if all(name in files for name in old_names):
             raise RejectedRequest(
                 "Both HCL and legacy JSON task files exist. Resolve them before retrying; no files were overwritten.",
                 "Needs information",
             )
-        if legacy_file and (
-            previous.get("Repository", "").casefold() != repository.casefold()
-            or previous.get("Directory") != directory
+        if operation == "create" and previous.get("SourceApproved") != fingerprint:
+            owned = self._owned(previous, repository, directory, task_id)
+            for name, content in files.items():
+                if name not in owned:
+                    raise RejectedRequest(
+                        "Existing Terraform is not owned by this task. Use operation update with explicit target_modules.",
+                        "Needs information",
+                    )
+                if hashlib.sha256(content.encode()).hexdigest() != owned[name]:
+                    raise RejectedRequest("The destination file has changed outside this agent. No files were overwritten.")
+        checkpoint({"SourceApproved": fingerprint})
+        return RepositorySnapshot(repository, directory, target.base, target.branch, head, operation, files)
+
+    def publish(
+        self,
+        *,
+        task_id: int,
+        fingerprint: str,
+        snapshot: RepositorySnapshot,
+        files: dict[str, str],
+        previous: dict[str, Any],
+        checkpoint: Callable[[dict[str, Any]], None],
+    ) -> Publication:
+        """Atomically publish inspected files; reconcile lost replies by content proof."""
+        repository, directory = snapshot.repository, snapshot.directory
+        if not files or any(
+            "/" in name or "\\" in name or name.startswith(".") or not self._terraform_file(name)
+            for name in files
         ):
-            raise RejectedRequest("The legacy JSON file is not owned by this task's publication record.")
-        if current_commit.get("message") == commit_message and current_file:
-            # A matching message alone is insufficient proof of an agent-owned write.
+            raise RejectedRequest("Publication requires safe Terraform filenames.", "Needs information")
+        target = self._target(
+            task_id=task_id, fingerprint=fingerprint, repository=repository, directory=directory,
+            base_branch=snapshot.base, previous=previous,
+        )
+        if target.branch != snapshot.branch:
+            raise RejectedRequest("The task PR changed while composing the request. Retry with a new request.", "Needs information")
+        branch, head, old_pr, base = target.branch, target.head, target.pull, target.base
+        current_commit, tree_entries = self._tree(repository, head)
+        deletions = (
+            {f"agent-task-{task_id}.tf", f"agent-task-{task_id}.tf.json"} & snapshot.files.keys()
+            if snapshot.operation == "create" else set()
+        ) - files.keys()
+        file_hashes = {name: hashlib.sha256(content.encode()).hexdigest() for name, content in files.items()}
+        content_hash = hashlib.sha256(json.dumps(file_hashes, sort_keys=True).encode()).hexdigest()
+        commit_message = f"Generate Terraform for ADO {task_id}\n\nplatform-agent-request:{fingerprint}"
+        if current_commit.get("message") == commit_message:
             if head not in (previous.get("Head"), previous.get("PendingCommit")):
                 raise RejectedRequest("The automation branch has an unrecognized commit. No files were overwritten.")
-            actual = self._blob_content(repository, str(current_file["sha"]))
-            if actual != content.encode():
-                raise RejectedRequest("The existing automation commit differs from the requested content.")
+            for name, content in files.items():
+                entry = tree_entries.get(self._path(directory, name))
+                if entry is None or self._blob_content(repository, str(entry["sha"])) != content.encode():
+                    raise RejectedRequest("The existing automation commit differs from the requested content.")
+            if any(self._path(directory, name) in tree_entries for name in deletions):
+                raise RejectedRequest("The existing automation commit has an incomplete file migration.")
             commit_sha = head
         else:
-            if branch_exists and previous.get("Head") != head and head != base_sha:
+            if head != snapshot.head:
+                raise RejectedRequest("The target branch changed while composing. No files were overwritten.", "Needs information")
+            if target.exists and previous.get("Head") not in (None, head) and head != target.base_sha:
                 raise RejectedRequest("The automation branch has unrecognized or human changes. No files were overwritten.")
-            owned_file = current_file or legacy_file
-            if owned_file:
-                actual_hash = hashlib.sha256(
-                    self._blob_content(repository, str(owned_file["sha"]))
-                ).hexdigest()
-                if previous.get("ContentHash") != actual_hash:
-                    raise RejectedRequest("The destination file has changed outside this agent. No files were overwritten.")
             checkpoint({
                 "Repository": repository,
                 "Directory": directory,
                 "Branch": branch,
                 "Head": head,
             })
-            if not branch_exists:
+            if not target.exists:
                 created = self.github.request(
                     "POST", repository, "/git/refs", accepted=(201,),
-                    json={"ref": f"refs/heads/{branch}", "sha": base_sha},
+                    json={"ref": f"refs/heads/{branch}", "sha": head},
                 )
                 created.close()
             changes: list[dict[str, Any]] = [
-                {"path": filename, "mode": "100644", "type": "blob", "content": content}
+                {
+                    "path": self._path(directory, name),
+                    "mode": tree_entries.get(self._path(directory, name), {}).get("mode", "100644"),
+                    "type": "blob", "content": content,
+                }
+                for name, content in files.items()
             ]
-            if legacy_file:
+            for name in sorted(deletions):
                 changes.append({
-                    "path": legacy_filename, "mode": legacy_file["mode"], "type": "blob", "sha": None,
+                    "path": self._path(directory, name), "mode": "100644", "type": "blob", "sha": None,
                 })
             tree = json_object(
                 self.github.request(
@@ -276,11 +410,14 @@ class Publisher:
         checkpoint({
             "Repository": repository, "Directory": directory, "Branch": branch,
             "Head": commit_sha, "ContentHash": content_hash, "PendingCommit": "",
+            "FileHashes": json.dumps(file_hashes, sort_keys=True),
+            "PublicationOperation": snapshot.operation,
         })
+        marker = f"platform-automation-agent work-item:{task_id}"
         body = (
             f"<!-- {marker} -->\n"
             f"Request fingerprint: `{fingerprint}`\n\n"
-            "Generated exclusively from the approved module catalog. "
+            "Requested module changes are constrained to the approved catalog; unrelated existing code is preserved. "
             "The agent has not validated or applied this Terraform. "
             "Repository workflows and reviewers own validation, planning, and approval."
         )

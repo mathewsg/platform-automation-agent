@@ -206,7 +206,7 @@ Create a Task (or the configured work-item type). Its description must contain a
 {
   "target_repository": "your-org/your-workload-repo",
   "base_branch": "main",
-  "target_directory": "stacks/request-123",
+  "operation": "create",
   "deployment_profile": "dev",
   "capabilities": ["describe-each-required-capability"],
   "requirements": "Describe the complete infrastructure request and supply required naming, sizes, CIDRs, and other configuration.",
@@ -219,16 +219,48 @@ Then add the configured ready tag, by default `Terraform-Ready`.
 The Azure DevOps rich-text editor can store indentation as HTML `&nbsp;` entities. The parser normalizes those spaces between JSON tokens while preserving literal spaces, Unicode, escaped quotes, and backslashes inside quoted values. Valid JSON does not need to be rewritten because of editor formatting. Malformed JSON receives a line/column diagnostic; schema errors identify field names without echoing their values.
 
 - `target_repository` must be in the tfvars allowlist and accessible to the publisher installation.
-- `target_directory` is a **GitHub-relative path using `/`**, not a local Windows path. Use a dedicated directory without other Terraform files. This first version creates a standalone root or updates the same task's managed file; it does not edit existing hand-written stacks.
+- `target_directory` is optional and defaults to `"."`, the repository root. Set it in the task's JSON description, for example `"target_directory": "stacks/dev"`, to use another **GitHub-relative path with `/`**. Traversal, hidden paths, symlinks, and submodules remain forbidden. Nested stacks are independent of a root deployment.
+- `operation` defaults to `"create"`. Creation never replaces another task's or hand-written Terraform; use `"update"` for existing code.
 - `deployment_profile` selects administrator-controlled subscription, location, tags, and AzureRM version constraints.
 - `capabilities` lists every requested capability. Incomplete or ambiguous module coverage blocks publication.
-- `required_module_paths` is optional. When supplied, unavailable paths block before calling the model. Only catalog-approved module directories are selectable.
+- `required_module_paths` is optional. When supplied, unavailable paths block before calling the model. Only catalog-approved module directories are selectable. Do not list `modules/naming`: resource modules use it internally; specify their declared naming inputs instead.
 - Never put credentials or secret values in work-item requests or Terraform inputs; use approved module-supported secret references.
 - To use an existing custom text field instead of the description, set `request_field` in tfvars.
 
-The output is `agent-task-<id>.tf`, containing readable native Terraform HCL. A controlled renderer can create only approved module compositions and provider/version blocks; the model cannot emit resource blocks, scripts, alternate module sources, or arbitrary HCL. Strings and object keys are quoted/escaped safely, literal interpolation sequences stay literal, and module-output references are constructed as typed HCL expressions from declared catalog outputs. Foundry's structured composition and internal cache artifacts still use JSON; the code published to GitHub does not.
+New configurations contain three matching native HCL files, committed together:
 
-On regeneration, an agent-owned `agent-task-<id>.tf.json` is replaced by the HCL file in one Git commit, reusing an existing open task PR. Migration requires matching repository/directory ownership and the previously recorded content hash; human edits, unrelated Terraform files, or both formats already present block publication instead of being overwritten. Do not manually delete the old file before retrying.
+- `main.tf`: approved module calls and provider/version configuration, using `var.<name>` for configurable literal values.
+- `variables.tf`: declarations for exactly those variable names, including the provider subscription.
+- `terraform.tfvars`: matching values, automatically loaded by Terraform. Primitive values have primitive root types; containers use `any` to preserve heterogeneous values while the approved module enforces its complete type constraints.
+
+Module-output dependencies stay native HCL expressions, never invalid expressions inside tfvars. Mixed literal/reference objects parameterize their literal portions. Module sources and Terraform/provider version constraints remain constants because Terraform does not allow ordinary input-variable references there.
+
+A controlled renderer, not model-written HCL, constructs the files. Strings and keys are safely escaped, literal interpolation stays literal, and output references must name declared catalog outputs. Foundry's composition/cache remains internal JSON.
+
+On regeneration, an unchanged, ownership/hash-verified `agent-task-<id>.tf` or `.tf.json` is replaced atomically by the three-file layout in the same directory and open task PR. Human edits, unowned Terraform, or both old task formats present block creation instead of being overwritten. Do not manually delete old output before retrying.
+
+### Updating existing Terraform
+
+Both previous agent output and hand-written native HCL are supported. Set `"operation": "update"`, list the exact existing **HCL module labels** in `target_modules`, and describe the input changes in `requirements`:
+
+```json
+{
+  "target_repository": "your-org/your-workload-repo",
+  "operation": "update",
+  "target_modules": ["existing_storage"],
+  "deployment_profile": "dev",
+  "capabilities": ["storage-account"],
+  "requirements": "Change the existing_storage replication setting to ZRS. Preserve all other configuration."
+}
+```
+
+Replace the example label with the actual `module "..."` label. Omit `target_directory` for root code, or supply the directory containing the existing stack.
+
+Updates preserve module addresses, sources, comments, backend/provider configuration, unrelated resources, files, and input assignments. Existing `var.<name>` bindings are reused; the effective assignment in `terraform.tfvars` or the highest-precedence `*.auto.tfvars` is updated. Literal inputs become matching variable declarations, tfvars values, and references. Object/map patches retain unspecified entries; explicit entry removals use an internal `{"$remove": true}` marker that never reaches generated Terraform. Lists are complete replacements. Required profile tags cannot be removed. A variable shared with another input/output/resource cannot be changed indirectly; give that input a dedicated variable first.
+
+Input-only updates retain the selected modules' existing full commit SHA instead of silently upgrading their source. All selected modules must use pinned Git sources in the approved repository and the same commit, and any administrator `module_commit` override must agree. Their paths must still be catalog-approved. Declared sensitive values are redacted from model context.
+
+Ambiguous changes, missing targets, computed object values that cannot be merged safely, JSON Terraform, module additions/deletions/source upgrades, and resource/provider/backend edits require clarification rather than an unrestricted rewrite. Use creation for a new standalone stack. Every supported update still goes to a separate branch/PR; concurrent human changes stop publication.
 
 Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags/location/subscription cannot be overridden by the request. The runtime does not run HCL linting or Terraform commands.
 
@@ -241,11 +273,13 @@ module_branch      = "main"
 module_directories = ["modules/*"]
 ```
 
-For each new request fingerprint, the reader App resolves the latest branch commit and checkpoints its full SHA **before indexing, model calls, or publication**. Retries reuse that SHA, even if `main` moves. Generated sources remain pinned to the same SHA. To disable branch tracking, set `module_commit` to an approved full 40-character SHA; an explicit pin overrides `module_branch`.
+For each new create-request fingerprint, the reader App resolves the latest branch commit and checkpoints its full SHA **before indexing, model calls, or publication**. Retries reuse that SHA, even if `main` moves. Input updates instead retain their existing module pin as described above. To disable branch tracking for creation, set `module_commit` to an approved full 40-character SHA; an explicit pin overrides `module_branch`.
 
-**Branch tracking automatically trusts newly merged commits.** Protect/review changes to the module repository's `main` branch. A new task or edited request selects the latest head; requeueing unchanged request text is a retry of the same snapshot and keeps its existing pin.
+**Branch tracking automatically trusts newly merged commits.** Protect/review changes to the module repository's `main` branch. A new or edited creation request selects the latest head; requeueing unchanged text retains its existing pin. Input updates keep their selected modules' existing pin.
 
 The wildcard discovers only immediate children of `modules` with their own `.tf` or `.tf.json` files at that resolved SHA. It does not recursively discover deeper modules. Automatic discovery excludes any path component named `example`, `examples`, `test`, or `tests` (case-insensitive), plus hidden components. Exact directory entries still work and can be mixed with wildcards; overlapping matches are deduplicated. Recursive/embedded wildcards are not supported, and every selector must match at least one module or catalog creation fails explicitly.
+
+`modules/naming` is excluded from discovery and cannot be selected explicitly or called separately in generated code, including cached compositions. Azure resource modules handle naming internally; their declared naming inputs and internal dependencies remain supported. Other module paths are unaffected.
 
 On first use of a resolved catalog, the reader App downloads that pinned repository snapshot. The agent parses each selected module's Terraform definitions for inputs, defaults, constraints, outputs, and provider requirements; bounded README excerpts provide discovery context. The catalog contains concrete module paths, never wildcard source URLs.
 
@@ -257,12 +291,12 @@ The catalog is cached immutably in Blob Storage using the resolved commit and co
 
 - The poller runs every two minutes by default and enqueues up to 50 eligible tasks per poll.
 - Conditional Table Storage updates enforce per-task ownership. A ten-minute Function timeout is bounded by a fifteen-minute processing lease.
-- Resolved module SHAs are checkpointed before indexing. Successful compositions are persisted with their request fingerprint and module SHA before publication. Pending commits and expected branch heads are checkpointed so retries can reconcile interrupted GitHub writes without duplicate PRs.
+- Module SHAs and immutable target-repository snapshots are checkpointed before model calls. Successful compositions include both SHAs in their cache key. Pending commits and per-file hashes let retries reconcile the whole atomic file set without duplicate PRs.
 - Changed requests reuse the task's open automation PR. Human branch/file changes are not force-pushed or overwritten. A closed PR for the exact same request is not reopened automatically.
 - Requests are re-read before publishing; superseded queue messages do not publish.
 - The queue retries up to five deliveries. A poison handler reports final failure. Lost enqueues are recovered after five minutes; interrupted processing/retry records are reconciled after thirty minutes.
 - Status is written as an idempotent Boards comment. Existing process states are not changed and tasks are not automatically closed.
-- Parser, source-policy, and output-format updates advance the request-policy version so earlier outcomes/cached compositions are not reused. After deploying the updated app, re-add the ready tag to regenerate a task with native HCL or retry one blocked by a platform module's external dependency. No description rewrite, module-repository change, or Table Storage deletion is needed for that retry.
+- Generation-policy updates advance the request-policy version so earlier outcomes/cached compositions are not reused. After deploying this version, re-add the ready tag to regenerate task-owned output with matching variable files and no standalone naming call. Existing descriptions with `target_directory` keep their explicit directory; omit it only when root output is intended. Remove any explicit `modules/naming` requirement. Table Storage deletion is not required.
 - The ready tag is removed on publication, rejection, or final failure. Correct the issue and re-add the tag to retry the same snapshot. If the fix requires a newer module branch commit, edit the request or create a new task before requeueing.
 - `PR created` means publication succeeded, **not** that validation passed. The app does not wait for or poll GitHub checks.
 

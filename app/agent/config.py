@@ -1,6 +1,6 @@
 """Translate Terraform-provided Function settings into runtime configuration.
 
-Python does not read tfvars directly: Terraform turns them into app settings
+Python does not read platform tfvars directly: Terraform turns them into app settings
 and Key Vault references. This module checks that configuration is usable,
 loads separate Azure DevOps and GitHub PATs, and fingerprints administrator
 policy used to authorize generation and destination repositories.
@@ -18,6 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from .models import DeploymentProfile
 
 MODULE_REPOSITORY = "mathewsg/plat-terraform-modules"
+NAMING_MODULE_PATH = "modules/naming"
 
 
 def is_module_directory_selector(value: str) -> bool:
@@ -72,8 +73,8 @@ class Settings:
         redefine a request.
         """
         value = {
-            # HCL publication must not reuse outcomes from the JSON output format.
-            "version": 5,
+            # Root defaults, variable files, and explicit existing-module updates.
+            "version": 7,
             "organization": self.ado_url.casefold(),
             "project": self.ado_project.casefold(),
             "request_field": self.request_field,
