@@ -1,0 +1,51 @@
+subscription_id = "00000000-0000-0000-0000-000000000000"
+tenant_id       = "00000000-0000-0000-0000-000000000000"
+location        = "uksouth"
+name_prefix     = "tfagent"
+environment     = "dev"
+
+# Premium incurs a baseline charge. Verify regional model availability and quota.
+function_plan_sku = "EP1"
+model = {
+  name     = "gpt-4.1-mini"
+  version  = "2025-04-14"
+  sku_name = "Standard"
+  capacity = 10
+}
+
+azure_devops_organization_url = "https://dev.azure.com/REPLACE_ORGANIZATION"
+azure_devops_project          = "REPLACE_PROJECT"
+
+# Replace both with real, reviewed values. No module paths have been verified.
+module_commit      = "0000000000000000000000000000000000000000"
+module_directories = ["REPLACE_WITH_VERIFIED_MODULE_DIRECTORY"]
+
+allowed_target_repositories = ["REPLACE_OWNER/REPLACE_WORKLOAD_REPOSITORY"]
+
+deployment_profiles = {
+  dev = {
+    subscription_id = "00000000-0000-0000-0000-000000000000"
+    location        = "uksouth"
+    tags            = { environment = "dev" }
+  }
+}
+
+# Register/install the two GitHub Apps before apply. Never commit their PEMs.
+# Terraform sends PEM contents to Key Vault using write-only secret attributes.
+github_catalog_app = {
+  app_id           = 1
+  installation_id  = 1
+  private_key_file = "C:\\secure\\module-reader.private-key.pem"
+  key_version      = 1
+}
+
+github_publisher_app = {
+  app_id           = 1
+  installation_id  = 1
+  private_key_file = "C:\\secure\\publisher.private-key.pem"
+  key_version      = 1
+}
+
+tags = {
+  workload = "platform-automation"
+}

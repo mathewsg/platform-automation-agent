@@ -1,0 +1,322 @@
+# Python code flow and file reference
+
+This guide explains the implemented Python application: how a ready Azure DevOps task becomes a module-only Terraform PR, which file owns each step, and how interrupted processing recovers.
+
+The application uses **standard Azure Functions**, not Durable Functions or MCP. It never invokes Terraform, checks GitHub CI, applies infrastructure, merges PRs, or automatically closes Boards tasks. See the [deployment guide](../README.md) for the separate, Terraform-managed application deployment.
+
+## 1. Reading map
+
+Start with the entry point, follow the coordinator, and then read the component responsible for the stage you need to understand.
+
+| Python file | Main responsibility | Important entry points |
+| --- | --- | --- |
+| [function_app.py](../app/function_app.py) | Register triggers and construct the runtime dependency graph | `runtime`, `poll_boards`, `generate_terraform`, `report_failed_request` |
+| [agent/__init__.py](../app/agent/__init__.py) | Describe the application package boundary | Package documentation |
+| [config.py](../app/agent/config.py) | Read app settings, decode signing keys, and identify administrator policy | `Settings.from_environment`, `Settings.policy_revision` |
+| [models.py](../app/agent/models.py) | Define request/model/queue contracts and extract JSON from task descriptions | `WorkRequest`, `GenerationPlan`, `WorkItem.fingerprint`, `parse_request` |
+| [service.py](../app/agent/service.py) | Coordinate stages and classify business/integration outcomes | `Agent.poll`, `Agent.process`, `Agent._process_owned`, `Agent.poison` |
+| [boards.py](../app/agent/boards.py) | Read tasks and post revision-aware, deduplicated outcomes | `Boards.ready_items`, `Boards.get`, `Boards.finish` |
+| [storage.py](../app/agent/storage.py) | Coordinate ownership, queue delivery, checkpoints, and immutable artifacts | `Storage.schedule`, `Storage.claim`, `Storage.checkpoint`, `Storage.complete` |
+| [catalog.py](../app/agent/catalog.py) | Parse approved module interfaces and check their dependency sources | `build_catalog`, `module_source` |
+| [planner.py](../app/agent/planner.py) | Request a typed composition from Foundry, without giving it tools | `Planner.compose`, `INSTRUCTIONS` |
+| [render.py](../app/agent/render.py) | Enforce composition policy and construct native Terraform JSON | `render` |
+| [github.py](../app/agent/github.py) | Authenticate Apps and safely create/update task branches and PRs | `GitHub`, `Publisher.publish`, `Publication` |
+| [http.py](../app/agent/http.py) | Bound HTTP requests, classify failures, and consume JSON responses | `Http.request`, `json_object` |
+| [errors.py](../app/agent/errors.py) | Separate rejected requests from retryable/permanent integration failures | `RejectedRequest`, `IntegrationError` |
+| [test_agent.py](../tests/test_agent.py) | Test contracts, catalog parsing, rendering, orchestration, and state ownership | Fixture builders and four test groups |
+| [test_publishing.py](../tests/test_publishing.py) | Test publication recovery, human-edit protection, PR reuse, and stream errors | `MemoryGitHub`, publication/download tests |
+
+## 2. End-to-end call flow
+
+```text
+Functions host
+  |
+  +-- Timer: PollBoards
+  |     poll_boards()
+  |       -> runtime().poll()
+  |           -> Boards.ready_items()
+  |           -> WorkItem.has_tag() + fingerprint()
+  |           -> Storage.schedule()
+  |                -> conditional Table write
+  |                -> base64-encoded Queue message
+  |
+  +-- Queue: GenerateTerraform
+  |     generate_terraform()
+  |       -> runtime().process(QueueMessage)
+  |           -> Storage.claim()
+  |           -> Agent._process_owned()
+  |                -> re-read task and parse WorkRequest
+  |                -> enforce repository/profile selection
+  |                -> load/build approved Catalog
+  |                -> check explicitly required modules
+  |                -> load cached plan or Planner.compose()
+  |                -> render() -> native Terraform JSON
+  |                -> persist accepted composition
+  |                -> re-read request for changes
+  |                -> Publisher.publish()
+  |                -> persist PR URL
+  |                -> Boards.finish()
+  |                -> Storage.complete()
+  |
+  +-- Poison queue: ReportFailedRequest
+        report_failed_request()
+          -> runtime().poison(QueueMessage)
+              -> acquire the same ownership gate
+              -> report final failure to Boards
+              -> complete the state record
+
+After publication:
+  GitHub workflows and humans own validation, planning, and review.
+```
+
+## 3. Startup: from tfvars to Python settings
+
+Python does **not** open the tfvars file.
+
+1. [Terraform configuration](../infra/function.tf) converts deployment variables into Function App settings and versioned Key Vault references.
+2. The Azure platform resolves the GitHub key references using the Function App's configured managed identity.
+3. A trigger calls `runtime`. Its `lru_cache` constructs one `Agent` and its clients per Python worker process.
+4. `Settings.from_environment` reads those settings, checks the approved commit/directories/repositories/profiles, and base64-decodes the PEM values.
+5. `runtime` creates the managed-identity credential, shared HTTP gateway, Boards/storage/model clients, read-only catalog GitHub client, and separate publisher client.
+
+An unresolved Key Vault reference is an explicit configuration error, not a string passed onward as a private key. Tokens and signing keys are not included in the model request.
+
+The runtime cache is only a client/configuration optimization. Workers can restart; ownership and recovery evidence live in Table/Blob Storage rather than Python globals.
+
+## 4. Polling, request identity, and scheduling
+
+`Boards.ready_items` uses WIQL to find up to 50 project/type/tag candidates, ordered by change time, then batch-loads the fields needed for generation. The WIQL `CONTAINS` operator is broader than an exact tag match, so `Agent.poll` additionally calls `WorkItem.has_tag`.
+
+Two hashes identify the work:
+
+- **Policy revision:** includes policy version, organization/project, request field, approved module commit/directories, destination allowlist, and deployment profiles. Credential rotation is excluded.
+- **Request fingerprint:** hashes the task ID, raw configured request-field text, and policy revision.
+
+Task revision numbers, comments, and tags are not fingerprint inputs. Therefore the agent's own comment/tag updates do not manufacture a new request. Because raw request text is used, editing its formatting can still change its fingerprint.
+
+The queue message contains only:
+
+```json
+{
+  "task_id": 123,
+  "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+The displayed hash is illustrative. Actual fingerprints are calculated by the application.
+
+`Storage.schedule` first records `Queued` in Table Storage using a conditional write, then sends the message. These are **not one distributed transaction**. If the send fails after the row is saved, the poller can reschedule the stale queued record later.
+
+## 5. Queue ownership and persistent state
+
+The queue binding decodes base64 according to [host.json](../app/host.json). `QueueMessage` rejects malformed IDs/fingerprints, and `Storage.claim` decides whether the snapshot is still eligible.
+
+Each task has one Table row:
+
+- Partition key: a hash of the configured organization URL and project.
+- Row key: task ID.
+- `Fingerprint`: the snapshot currently represented by the row.
+- `Owner` and `LeaseUntil`: an application-level ownership token/window.
+- Azure ETag: the compare-and-swap condition for writes.
+
+These are application leases, not Azure Table service locks. Two competing workers cannot both win the same ETag update. Stale, already completed, or currently leased messages yield no claim and do not enter generation.
+
+The shipped host timeout is ten minutes; the ownership window is fifteen minutes. If a normal processing path completes, `Storage.complete` clears ownership. If processing exits without completion, the claim context releases ownership and leaves `Retrying`. If the host terminates the process before cleanup, the ownership timestamp eventually expires.
+
+Useful record fields:
+
+| Fields | Purpose |
+| --- | --- |
+| `Status`, `EnqueuedAt`, `CompletedAt`, `LastError` | Scheduling, reconciliation, and operational outcome |
+| `Repository`, `Directory`, `Branch` | Identify the publication location across retries/changed requests |
+| `Head` | Last checkpointed branch head |
+| `PendingCommit` | Commit intended for a reference update whose result might be unknown |
+| `ContentHash` | SHA-256 of the agent-managed file, used to detect external edits |
+| `PullRequestUrl` | Link saved after PR creation/reconciliation |
+
+New fingerprints preserve publication evidence so the task's open PR can be reused. Do not edit these proofs manually to bypass human-change protection.
+
+## 6. Parsing and authorizing the task
+
+`Agent._process_owned` re-reads the task before expensive work. A different fingerprint or missing ready tag makes the message `Superseded`.
+
+`parse_request` accepts:
+
+- A direct JSON object.
+- JSON wrapped by Boards rich-text HTML.
+- One fenced JSON block.
+
+It does not interpret HTML or execute text. Strict request fields reject unknown properties, unsafe destination paths, and ambiguous capability lists. Error comments identify invalid field locations without echoing their supplied values.
+
+The coordinator then checks:
+
+1. The target repository is on the administrator allowlist.
+2. The requested deployment profile exists.
+3. The catalog matches the approved module snapshot.
+4. Every explicitly named `required_module_paths` entry exists in that catalog.
+
+An explicit missing path stops processing **before a model call or branch creation**. A repository access/configuration failure instead becomes `Failed`; it must not be reported as proof that a module is missing.
+
+## 7. Catalog loading and repository indexing
+
+`Agent._catalog` uses this immutable artifact-key shape:
+
+```text
+v1/catalog/<approved-commit>/<hash-of-approved-directories>.json
+```
+
+A cached catalog must deserialize and match both commit and directory set. Corrupt/mismatched artifacts fail rather than silently switching revisions.
+
+On a cache miss, `build_catalog`:
+
+1. Downloads the approved commit through the read-only GitHub App.
+2. Checks compressed/uncompressed size, repository paths, links, and indexed-file sizes.
+3. Reads relevant archive members into memory without extracting files onto disk.
+4. Parses each selected directory's own `.tf` or `.tf.json` files.
+5. Extracts variable names/types/defaults/validation metadata, output names, and parsed Terraform configuration metadata.
+6. Recursively checks local and same-repository/same-commit nested module sources; rejects source escapes, external/floating sources, and cycles.
+7. Adds bounded README context and returns the selectable module catalog.
+
+Only directories named in `module_directories` are advertised as selectable modules. Helper dependencies are checked but do not automatically become selectable. Examples/tests are not automatically discovered as reusable modules.
+
+A variable is required when its declaration has **no `default` key**; a declared null default is different from no default. Output names are recorded, not evaluated. Validation expressions/types are discovery metadata, not a substitute for Terraform semantic validation.
+
+The shared `module_source` constructor produces the approved Git source and full SHA. Neither the work item nor the model can supply a replacement repository.
+
+## 8. Foundry composition and controlled rendering
+
+The composition artifact key is:
+
+```text
+v1/requests/<table-partition>/<task-id>/<request-fingerprint>.json
+```
+
+A successful cached composition avoids another model call and makes retry output repeatable. Otherwise `Planner.compose` sends the request, selected profile, and catalog to the Azure OpenAI v1 Responses endpoint:
+
+- Managed identity authenticates inference.
+- `GenerationPlan` supplies the strict output JSON schema.
+- Instructions treat task/README content as data, not authority.
+- No repository-writing tools are exposed.
+- Conversation storage is disabled.
+
+The answer describes module instances, input assignments, capability coverage, unavailable capabilities, and any clarification needed. It is **not HCL or a Terraform execution plan**.
+
+`render` then checks:
+
+- Every requested capability maps to existing selected instance names.
+- Selected/explicitly required module paths are in the approved catalog.
+- Inputs are declared, not duplicated, and do not replace module metaparameters such as `source` or `providers`.
+- Required inputs exist and profile-controlled location/subscription/tags are respected.
+- Output references name selected instances and declared catalog outputs, without cycles.
+
+Input `value_json` values are decoded as literals. The only expression escape hatch is an application-defined marker:
+
+```json
+{
+  "$module_output": {
+    "module": "group",
+    "output": "id"
+  }
+}
+```
+
+This is an illustrative instance/output pair. The renderer must find the real names in the selected composition/catalog before constructing an expression such as `${module.ado_123_group.id}`. Markers can be nested in objects/lists.
+
+Ordinary `${` and `%{` sequences are escaped so model-supplied strings do not become Terraform expressions merely because they appear in JSON.
+
+The resulting `agent-task-123.tf.json` contains only application-constructed `terraform`, `provider`, and `module` roots. There is no model-controlled root for resources, data sources, provisioners, or scripts. The accepted composition is persisted **after rendering succeeds and before publication**.
+
+These checks are construction/request guardrails. They do not execute variable validation expressions, providers, module scripts, Terraform validation, or a plan.
+
+## 9. GitHub publication and unknown-result recovery
+
+Before calling Publisher, the coordinator re-reads the request/tag again to avoid publishing a snapshot it already knows has changed.
+
+`GitHub` signs an App JWT to obtain a short-lived installation token scoped to the requested repository and client role. Tokens are cached in memory with an expiry margin. The catalog client rejects repository mutations; publisher access is separately constrained by its App installation and the application's allowlist.
+
+`Publisher.publish` follows this sequence:
+
+1. Resolve the requested base branch, or the actual repository default.
+2. Reuse the task's existing open automation PR/branch when known; otherwise use `automation/ado-123-<fingerprint-prefix>`.
+3. Read the branch commit/tree and inspect the destination.
+4. Reject symlinks/submodules, unrelated Terraform files, and unrecognized branch/file changes.
+5. Checkpoint repository, directory, branch, and current head.
+6. Create the branch if absent, construct a Git tree containing the managed file change, and create its commit.
+7. Persist `PendingCommit` **before** moving the branch reference.
+8. Update the reference with `force: false`, then checkpoint the new head/content hash and clear the pending marker.
+9. Find the task-marked PR, create a draft if absent, or update the existing PR body/fingerprint.
+10. Return `Publication` with link and integrity proofs.
+
+The dedicated target directory rule is structural: this version does not merge generated configuration into existing hand-written stacks. Repository-wide Terraform compatibility is GitHub's responsibility.
+
+### Why the pending commit matters
+
+GitHub may move a branch successfully while the response is lost. Retrying as though nothing happened risks duplicate or conflicting writes.
+
+The retry instead compares the current commit with known `Head`/`PendingCommit` evidence, the request marker, and exact rendered bytes. It can accept the already-completed mutation and continue to PR creation. A matching commit message alone is not sufficient proof.
+
+Human branch/file changes are rejected rather than overwritten or force-pushed. An explicitly closed PR for the exact snapshot is not reopened automatically.
+
+The application is not a distributed transaction across Boards, Storage, and GitHub. Partial branches/commits/PRs can exist after an integration failure; persisted proofs support safe reconciliation rather than pretending all remote effects rolled back.
+
+## 10. Boards feedback and final state
+
+After publication, Agent saves the PR URL and calls `Boards.finish`.
+
+1. Re-read the request fingerprint.
+2. Search comments for a fingerprint/status marker to avoid duplicate POSTs.
+3. Post an escaped status/message if that outcome has not already been recorded.
+4. Re-read the task because comment creation and tag modification are separate operations.
+5. PATCH only the ready tag, with a revision test to avoid overwriting concurrent edits.
+
+Unrelated tags and the task's process state are preserved. If newer request text is detected, `finish` returns False and the storage outcome becomes `Superseded`; an older snapshot comment may already exist, but the newer request's ready tag is not deliberately finalized.
+
+`PR created` means publication succeeded. The application stops there; it does not mark checks successful or wait for CI/human review.
+
+## 11. Failures, retries, and operational interpretation
+
+| Situation | Code path | Outcome |
+| --- | --- | --- |
+| Missing module/capability or rejected publication policy | `RejectedRequest` | `Blocked` or the explicit rejection status; report to Boards |
+| Missing/ambiguous request data | `RejectedRequest(status="Needs information")` | Report the issue rather than invent values |
+| Permanent access/configuration failure | `IntegrationError(retryable=False)` | `Failed`, not "module unavailable" |
+| Temporary HTTP/concurrency failure | `IntegrationError(retryable=True)` | Save `LastError`, re-raise, and allow queue retry |
+| Other processing exception | Propagates through ownership cleanup | Host logs/retries; poison handling can use a generic diagnostic message |
+| Duplicate/stale/leased queue message | `Storage.claim` yields no claim | Skip generation; do not overwrite another run |
+| Request changed or ready tag removed | Coordinator freshness checks | `Superseded` |
+| Retry budget exhausted | Poison trigger and `Agent.poison` | Reacquire ownership, report final failure, and complete the row |
+
+Terminal reporting assumes the Boards/state writes themselves succeed; failures in reporting still propagate and can be retried.
+
+The shipped [host configuration](../app/host.json) allows five queue deliveries and a two-minute visibility delay after failure. The poller does not continually create fresh messages that would reset that dequeue budget.
+
+Reconciliation uses the last enqueue timestamp:
+
+- A stale `Queued` record can be enqueued again after five minutes.
+- `Retrying`/interrupted `Processing` records use a thirty-minute reconciliation threshold, after any active ownership window has ended.
+- A normal queue redelivery can claim released work sooner; these thresholds control the **poller's extra sends**, not every retry.
+
+After a reported terminal outcome, the ready tag is removed. Correct the issue and re-add the tag to request another attempt.
+
+## 12. Tests, debugging, and maintenance
+
+The test files use fictional module paths and fake services, not evidence about the private repository's real inventory.
+
+- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise missing modules, complete capability accounting, profile enforcement, literal/reference handling, source restrictions, duplicate delivery, interrupted ownership, and lost enqueue recovery.
+- [Publisher/download tests](../tests/test_publishing.py) simulate a remote ref update followed by a lost response, verify PR reuse and human-edit protection, and check credential-safe download errors.
+- See [development checks](../README.md#development-checks) for the normal test/type-check commands.
+
+For diagnosis, follow the stage rather than treating every error as an AI issue:
+
+| Symptom | Start here |
+| --- | --- |
+| Worker cannot initialize | `Settings.from_environment`; app settings and Key Vault reference resolution |
+| No tasks are scheduled | `Boards.ready_items`, exact ready-tag matching, work-item type, and identity permissions |
+| Catalog approval fails | Approved SHA/directories, snapshot parsing, and nested source restrictions |
+| Needs information / Blocked | Request fields, declared inputs/outputs, coverage, and deployment profile |
+| Publisher refuses an update | Expected head/content proofs, human changes, dedicated directory, and existing PR disposition |
+| Repeated transient failures | `LastError`, task ID/fingerprint logs, queue delivery count, and owner/timestamp state |
+
+Keep configuration/signing material and raw generated content out of logs. Pydantic schema-model explanations intentionally use comments rather than new class docstrings: class docstrings can alter the JSON schema supplied to Foundry.
+
+Python comments/docstrings are included in Terraform's source-package hash. Documentation-only Python changes therefore produce a new deployment ZIP on the next apply, even when executable behavior is unchanged. This guide itself is outside the application package.
