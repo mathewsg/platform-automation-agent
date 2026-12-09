@@ -123,6 +123,16 @@ def response(value, status=200):
     return result
 
 
+def boards_rich_text(request):
+    """Mirror the editor's spans, block breaks, HTML quotes, and nbsp indentation."""
+    lines = json.dumps(request.model_dump(), indent=2, ensure_ascii=False).splitlines()
+    body = "".join(
+        "<div>" + html.escape(line).replace("  ", "&nbsp; ", 1) + "<br> </div>"
+        for line in lines[1:-1]
+    )
+    return "<span>{<br></span>" + body + "<span>}</span><br>"
+
+
 class BoardsTokenTests(unittest.TestCase):
     """Verify PAT authentication on real Boards read/reporting code paths."""
 
@@ -196,6 +206,27 @@ class RequestAndRenderingTests(unittest.TestCase):
             with self.subTest(directory=directory), self.assertRaises(RejectedRequest):
                 parse_request(request.model_dump_json().replace("stacks/dev", directory.replace("\\", "\\\\")))
 
+    def test_request_accepts_nonbreaking_indentation_from_the_boards_editor(self):
+        request = work_request()
+        self.assertEqual(parse_request(boards_rich_text(request)), request)
+
+    def test_fenced_rich_text_preserves_literal_nonbreaking_spaces_quotes_and_backslashes(self):
+        request = work_request(
+            requirements='Keep a\u00a0b, quoted "x\u00a0y", C:\\files\\a\u00a0b, and literal &nbsp; unchanged.'
+        )
+        description = (
+            '<p>A note with an unmatched &quot; before the code.</p>'
+            "<pre>```json<br>" + boards_rich_text(request) + "<br>```</pre>"
+        )
+        self.assertEqual(parse_request(description), request)
+
+    def test_invalid_json_reports_a_position_without_echoing_input_values(self):
+        with self.assertRaises(RejectedRequest) as raised:
+            parse_request('{"requirements": "test-value-that-must-not-be-echoed",\n')
+        self.assertEqual(raised.exception.status, "Needs information")
+        self.assertRegex(str(raised.exception), r"Invalid request JSON.*line \d+ column \d+")
+        self.assertNotIn("test-value-that-must-not-be-echoed", str(raised.exception))
+
     def test_module_only_rendering_pins_sources_and_escapes_expressions(self):
         composition = plan()
         composition.modules[0].inputs[0].value_json = '"${file(\\"secret\\")} %{ if true }"'
@@ -267,7 +298,7 @@ class RequestAndRenderingTests(unittest.TestCase):
 
 
 class CatalogTests(unittest.TestCase):
-    """Verify interfaces and source restrictions using actual HCL/JSON parsing."""
+    """Verify selected interfaces and generated sources using actual parsing."""
 
     @staticmethod
     def archive(files):
@@ -281,7 +312,7 @@ class CatalogTests(unittest.TestCase):
                 archive.addfile(member, io.BytesIO(data))
         return buffer.getvalue()
 
-    def test_indexes_actual_hcl_types_defaults_outputs_and_local_dependencies(self):
+    def test_indexes_actual_hcl_types_defaults_outputs_without_selecting_helpers(self):
         github = Mock()
         github.archive.return_value = self.archive({
             "modules/group/main.tf": (
@@ -302,16 +333,45 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(schema.variables["tags"].default, {})
         self.assertEqual(schema.outputs, ["id"])
 
-    def test_external_nested_source_blocks_catalog_approval(self):
+    def test_external_dependencies_keep_generated_sources_in_platform_repository(self):
+        github = Mock()
+        for source in (
+            "Azure/avm-utl-interfaces/azure",
+            "git::https://github.com/example/shared-modules.git//interfaces?ref=main",
+        ):
+            github.archive.return_value = self.archive({
+                "modules/group/main.tf": (
+                    'variable "name" { type = string }\n'
+                    f'module "external" {{ source = {json.dumps(source)} }}'
+                ),
+            })
+            for selectors in (("modules/group",), ("modules/*",)):
+                with self.subTest(source=source, selectors=selectors):
+                    result = build_catalog(github, COMMIT, selectors)
+                    output = json.loads(render(42, work_request(), plan(), result, PROFILE))
+                    self.assertEqual(output["module"], {
+                        "ado_42_group": {
+                            "source": (
+                                "git::https://github.com/mathewsg/plat-terraform-modules.git"
+                                f"//modules/group?ref={COMMIT}"
+                            ),
+                            "name": "demo",
+                        },
+                    })
+
+    def test_nested_helper_dependencies_are_not_checked_or_made_selectable(self):
         github = Mock()
         github.archive.return_value = self.archive({
-            "modules/group/main.tf": 'module "external" { source = "other/module/azurerm" }'
+            "modules/group/main.tf": (
+                'variable "name" { type = string }\n'
+                'module "roles" { source = "./modules/role_assignments" }'
+            ),
+            "modules/group/modules/role_assignments/main.tf": (
+                'module "interfaces" { source = "Azure/avm-utl-interfaces/azure" }'
+            ),
         })
-        for selectors in (("modules/group",), ("modules/*",)):
-            with self.subTest(selectors=selectors), self.assertRaisesRegex(
-                IntegrationError, "outside the approved"
-            ):
-                build_catalog(github, COMMIT, selectors)
+        result = build_catalog(github, COMMIT, ("modules/*",))
+        self.assertEqual(set(result.modules), {"modules/group"})
 
     def test_wildcard_discovers_only_immediate_reusable_children_and_deduplicates(self):
         github = Mock()
@@ -368,6 +428,7 @@ class CatalogTests(unittest.TestCase):
         github = Mock()
         github.archive.return_value = self.archive({
             "modules/group/main.tf.json": json.dumps({
+                "module": {"interfaces": {"source": "Azure/avm-utl-interfaces/azure"}},
                 "variable": {
                     "name": {
                         "type": "string",

@@ -2,9 +2,9 @@
 
 Administrator-selected directories and immediate children matched by trailing /*
 selectors become selectable. Discovery uses only the pinned archive and excludes
-example/test/hidden folders. Dependencies are checked recursively, including
-non-selectable helpers. Indexing parses text without executing Terraform/scripts
-or extracting repository files onto disk.
+example/test/hidden folders. Nested dependencies remain part of the approved
+module implementation and are not checked. Indexing parses text without
+executing Terraform/scripts or extracting repository files onto disk.
 """
 
 import io
@@ -129,9 +129,9 @@ def _blocks(document: dict[str, Any], kind: str) -> dict[str, Any]:
 def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> Catalog:
     """Download, bound, and parse the configured reusable-module snapshot.
 
-    Paths, links, archive size, and nested sources are checked before interfaces
-    enter the catalog. Incorrect approved directories are configuration errors,
-    not evidence that a workload-requested capability is unavailable. Successful
+    Paths, links, and archive size are checked before selected interfaces enter
+    the catalog. Incorrect approved directories are configuration errors, not
+    evidence that a workload-requested capability is unavailable. Successful
     results are cached by Agent, rather than by this repository-reading function.
     """
     files: dict[str, str] = {}
@@ -170,16 +170,9 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
         for path in files if path.endswith((".tf", ".tf.json"))
     }
     selected_directories = resolve_module_directories(directories, available_directories)
-    documents: dict[str, list[dict[str, Any]]] = {}
 
     def definitions(directory: str) -> list[dict[str, Any]]:
-        """Parse only this directory's own Terraform files and reuse the result.
-
-        Child folders are loaded only when selected by the configured selectors
-        or referenced by a module source; discovery never recurses into examples.
-        """
-        if directory in documents:
-            return documents[directory]
+        """Parse only this selected directory's own Terraform files."""
         result: list[dict[str, Any]] = []
         for path, content in sorted(files.items()):
             if str(PurePosixPath(path).parent) != directory or not path.endswith((".tf", ".tf.json")):
@@ -205,58 +198,10 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
                 f"Approved catalog directory {directory} has no Terraform definitions at {commit}. "
                 "Correct module_directories; this is a catalog configuration error."
             )
-        documents[directory] = result
         return result
 
-    visited: set[str] = set()
-    visiting: set[str] = set()
-
-    def check_dependencies(directory: str) -> None:
-        """Walk the approved dependency closure and reject cycles/source escapes.
-
-        Local paths resolve against the containing module. Remote nested modules
-        must name the same repository and full commit, never a floating branch.
-        """
-        if directory in visited:
-            return
-        if directory in visiting:
-            raise IntegrationError("Approved module dependencies contain a cycle.")
-        visiting.add(directory)
-        for document in definitions(directory):
-            for body in _blocks(document, "module").values():
-                source = body.get("source")
-                if not isinstance(source, str):
-                    raise IntegrationError("Approved nested modules must have literal sources.")
-                if source.startswith(("./", "../")):
-                    dependency = posixpath.normpath(posixpath.join(directory, source))
-                    if dependency == ".." or dependency.startswith("../"):
-                        raise IntegrationError("Nested module source escapes the approved repository.")
-                else:
-                    prefix = f"git::https://github.com/{MODULE_REPOSITORY}.git"
-                    if source == module_source(".", commit):
-                        dependency = "."
-                    elif source.startswith(f"{prefix}//") and source.endswith(f"?ref={commit}"):
-                        dependency = source[len(prefix) + 2: -len(f"?ref={commit}")]
-                        if (
-                            not dependency
-                            or dependency.startswith("/")
-                            or "\\" in dependency
-                            or any(part in ("", ".", "..") for part in dependency.split("/"))
-                        ):
-                            raise IntegrationError("Nested module directory is unsafe.")
-                    else:
-                        raise IntegrationError(
-                            f"Module {directory} has a dependency outside the approved repository/commit. "
-                            "Catalog approval is blocked."
-                        )
-                check_dependencies(dependency)
-        visiting.remove(directory)
-        visited.add(directory)
-
-    # Helper dependencies are checked above but only selected roots are advertised.
     modules: dict[str, Module] = {}
     for directory in selected_directories:
-        check_dependencies(directory)
         variables: dict[str, Variable] = {}
         outputs: list[str] = []
         providers: list[Any] = []

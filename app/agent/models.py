@@ -175,18 +175,43 @@ class _DescriptionText(HTMLParser):
             self.parts.append("\n")
 
 
+def _normalize_html_json_whitespace(text: str) -> str:
+    """Replace decoded HTML nbsp indentation without changing quoted JSON data.
+
+    The editor uses U+00A0 to preserve indentation, but JSON permits only ASCII
+    whitespace between tokens. Track strings/escapes so intentional nonbreaking
+    spaces inside input values remain exactly as supplied.
+    """
+    normalized: list[str] = []
+    in_string = False
+    escaped = False
+    for character in text:
+        normalized.append(" " if character == "\u00a0" and not in_string else character)
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+        elif character == '"':
+            in_string = True
+    return "".join(normalized)
+
+
 def parse_request(description: str) -> WorkRequest:
     """Read direct, HTML-wrapped, or fenced JSON as a strict WorkRequest.
 
     Size/shape failures become Needs information rather than guessed defaults.
-    Error reporting lists field locations without echoing their supplied values.
+    Error reporting gives JSON positions or field names without echoing values.
     Code fences inside an already valid-looking JSON object remain input data.
     """
     if len(description) > 65536:
         raise RejectedRequest("The request field exceeds the 64 KiB limit.", "Needs information")
     text = description.strip()
     # Avoid interpreting literal markup inside a direct JSON request as HTML.
-    if not text.startswith(("{", "```")):
+    html_input = not text.startswith(("{", "```"))
+    if html_input:
         parser = _DescriptionText()
         parser.feed(text)
         text = "".join(parser.parts).strip()
@@ -195,12 +220,25 @@ def parse_request(description: str) -> WorkRequest:
         if len(blocks) != 1:
             raise RejectedRequest("Include exactly one JSON request block.", "Needs information")
         text = blocks[0]
+    if html_input:
+        text = _normalize_html_json_whitespace(text)
     try:
         return WorkRequest.model_validate_json(text)
     except ValidationError as error:
+        details = error.errors(include_input=False)
+        syntax_error = next((entry for entry in details if entry["type"] == "json_invalid"), None)
+        if syntax_error is not None:
+            diagnostic = str(syntax_error.get("ctx", {}).get("error", ""))
+            position = re.search(r"\bline \d+ column \d+\b", diagnostic)
+            location = f" at {position.group(0)}" if position is not None else ""
+            raise RejectedRequest(
+                f"Invalid request JSON{location}. Paste only one request JSON object "
+                "into the configured description field.",
+                "Needs information",
+            ) from error
         locations = ", ".join(
             ".".join(str(part) for part in entry["loc"]) or "request JSON"
-            for entry in error.errors(include_input=False)
+            for entry in details
         )
         raise RejectedRequest(
             f"Invalid request fields: {locations}. Follow the documented task JSON format.",

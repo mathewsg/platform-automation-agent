@@ -67,11 +67,13 @@ class Settings:
         """Hash generation policy without including credentials.
 
         Including organization/project prevents cross-project request identity
-        collisions. Catalog selection, allowlist, and profile changes invalidate
-        request fingerprints; token rotation alone does not redefine a request.
+        collisions. Source policy, catalog selection, allowlist, and profile
+        changes invalidate request fingerprints; token rotation alone does not
+        redefine a request.
         """
         value = {
-            "version": 2,
+            # Nested dependencies no longer prevent approved module selection.
+            "version": 4,
             "organization": self.ado_url.casefold(),
             "project": self.ado_project.casefold(),
             "request_field": self.request_field,

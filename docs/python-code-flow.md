@@ -19,7 +19,7 @@ Start with the entry point, follow the coordinator, and then read the component 
 | [service.py](../app/agent/service.py) | Pin request module revisions, coordinate stages, and classify outcomes | `Agent.poll`, `Agent.process`, `Agent._module_commit`, `Agent._process_owned`, `Agent.poison` |
 | [boards.py](../app/agent/boards.py) | Authenticate with the DevOps PAT, read tasks, and post revision-aware outcomes | `Boards.ready_items`, `Boards.get`, `Boards.finish` |
 | [storage.py](../app/agent/storage.py) | Coordinate ownership, queue delivery, checkpoints, and immutable artifacts | `Storage.schedule`, `Storage.claim`, `Storage.checkpoint`, `Storage.complete` |
-| [catalog.py](../app/agent/catalog.py) | Resolve pinned module selectors, parse interfaces, and check dependency sources | `resolve_module_directories`, `build_catalog`, `module_source` |
+| [catalog.py](../app/agent/catalog.py) | Resolve pinned module selectors and parse selected interfaces | `resolve_module_directories`, `build_catalog`, `module_source` |
 | [planner.py](../app/agent/planner.py) | Request a typed composition from Foundry, without giving it tools | `Planner.compose`, `INSTRUCTIONS` |
 | [render.py](../app/agent/render.py) | Enforce composition policy and construct native Terraform JSON | `render` |
 | [github.py](../app/agent/github.py) | Resolve module branch heads, authenticate Apps, and safely publish PRs | `GitHub.branch_commit`, `Publisher.publish`, `Publication` |
@@ -154,7 +154,9 @@ New fingerprints preserve publication evidence so the task's open PR can be reus
 - JSON wrapped by Boards rich-text HTML.
 - One fenced JSON block.
 
-It does not interpret HTML or execute text. Strict request fields reject unknown properties, unsafe destination paths, and ambiguous capability lists. Error comments identify invalid field locations without echoing their supplied values.
+It extracts HTML text without executing markup. The editor's `&nbsp;` indentation becomes U+00A0 during HTML decoding; `_normalize_html_json_whitespace` changes that character to an ASCII space only outside JSON strings. A quote/escape-aware linear scan preserves literal nonbreaking spaces, escaped quotes, and backslashes inside values. Fenced JSON is extracted before normalization so surrounding prose cannot affect string tracking.
+
+Strict request fields still reject unknown properties, unsafe destination paths, and ambiguous capability lists. Syntax errors report the JSON parser's line/column after text extraction; schema errors report field names. Neither echoes supplied field values. The input-policy version advances with this interpretation change so old rejected outcomes are not reused when a user requeues the task.
 
 The coordinator then checks:
 
@@ -185,14 +187,13 @@ On a cache miss, `build_catalog`:
 3. Reads relevant archive members into memory without extracting files onto disk.
 4. Finds directories with their own `.tf`/`.tf.json` files and resolves configured exact paths or terminal `/*` selectors against those paths, then parses each selected directory.
 5. Extracts variable names/types/defaults/validation metadata, output names, and parsed Terraform configuration metadata.
-6. Recursively checks local and same-repository/same-commit nested module sources; rejects source escapes, external/floating sources, and cycles.
-7. Adds bounded README context and returns the selectable module catalog.
+6. Adds bounded README context and returns the selectable module catalog.
 
 `module_directories = ["modules/*"]` selects only immediate child directories containing Terraform definitions at that pinned commit. Wildcards are not recursive: `modules/group/internal` is not selected by `modules/*`. Automatic discovery excludes hidden path components and components named `example`, `examples`, `test`, or `tests`, case-insensitively. These exclusions concern wildcard discovery; exact administrator-selected directories retain their existing behavior.
 
 `resolve_module_directories` validates each selector, expands matches, deduplicates overlaps, and sorts the final concrete paths for repeatable catalogs. Each wildcard must match even if another selector succeeds; otherwise an incorrect pattern could silently omit modules. Embedded/recursive glob syntax is rejected.
 
-Only exact-selected or discovered directories are advertised as selectable modules. Helper dependencies are checked but do not automatically become selectable. Catalog caches store concrete paths; the same resolver verifies their selector scope without downloading the repository on each use. Wildcards/branch names never appear in generated module sources. Later `main` revisions affect new requests, not retries of a previously pinned snapshot.
+Only exact-selected or discovered directories are advertised as selectable modules. Dependencies inside those modules are not traversed or source-validated and do not automatically become selectable. They may use local paths, other Git repositories, or Terraform Registry modules; platform-module maintainers and GitHub workflows own their review and validation. Catalog caches store concrete paths; the same resolver verifies their selector scope without downloading the repository on each use. Wildcards/branch names never appear in generated module sources. Later `main` revisions affect new requests, not retries of a previously pinned snapshot.
 
 A variable is required when its declaration has **no `default` key**; a declared null default is different from no default. Output names are recorded, not evaluated. Validation expressions/types are discovery metadata, not a substitute for Terraform semantic validation.
 
@@ -321,7 +322,7 @@ After a reported terminal outcome, the ready tag is removed. Correct the issue a
 
 The test files use fictional module paths and fake services, not evidence about the private repository's real inventory.
 
-- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise PAT-authenticated Boards reads/reporting, service-token separation, wildcard discovery/cache scope, branch pin recovery, capability accounting, profile enforcement, literal/reference handling, source restrictions, duplicate delivery, interrupted ownership, and lost enqueue recovery.
+- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise real Boards rich-text indentation, preservation of quoted data, safe JSON diagnostics, PAT-authenticated reads/reporting, service-token separation, wildcard discovery/cache scope, branch pin recovery, capability accounting, profile enforcement, allowed internal dependencies with restricted generated sources, duplicate delivery, and interrupted-state recovery.
 - [Publisher/download tests](../tests/test_publishing.py) simulate a remote ref update followed by a lost response, verify shared direct PAT headers and reader mutation guards, protect human edits, check branch-head response shapes, and check credential-safe download errors.
 - See [development checks](../README.md#development-checks) for the normal test/type-check commands.
 - [Terraform publishing tests](../infra/tests/publishing.tftest.hcl) use mocked providers and fake credentials to check bootstrap-without-code, revisioned publication, and legacy-filename recovery without Azure changes.
@@ -332,7 +333,7 @@ For diagnosis, follow the stage rather than treating every error as an AI issue:
 | --- | --- |
 | Worker cannot initialize | `Settings.from_environment`; app settings and Key Vault reference resolution |
 | No tasks are scheduled | `Boards.ready_items`, exact ready-tag matching, work-item type, DevOps PAT expiry/scopes, and the owner's project permissions |
-| Catalog approval fails | Approved SHA/directories, snapshot parsing, and nested source restrictions |
+| Catalog approval fails | Approved SHA/directories, archive safety, and selected module interface parsing |
 | Needs information / Blocked | Request fields, declared inputs/outputs, coverage, and deployment profile |
 | Publisher refuses an update | Expected head/content proofs, human changes, dedicated directory, and existing PR disposition |
 | Repeated transient failures | `LastError`, task ID/fingerprint logs, queue delivery count, and owner/timestamp state |

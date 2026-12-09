@@ -216,6 +216,8 @@ Create a Task (or the configured work-item type). Its description must contain a
 
 Then add the configured ready tag, by default `Terraform-Ready`.
 
+The Azure DevOps rich-text editor can store indentation as HTML `&nbsp;` entities. The parser normalizes those spaces between JSON tokens while preserving literal spaces, Unicode, escaped quotes, and backslashes inside quoted values. Valid JSON does not need to be rewritten because of editor formatting. Malformed JSON receives a line/column diagnostic; schema errors identify field names without echoing their values.
+
 - `target_repository` must be in the tfvars allowlist and accessible to the publisher installation.
 - `target_directory` is a **GitHub-relative path using `/`**, not a local Windows path. Use a dedicated directory without other Terraform files. This first version creates a standalone root or updates the same task's managed file; it does not edit existing hand-written stacks.
 - `deployment_profile` selects administrator-controlled subscription, location, tags, and AzureRM version constraints.
@@ -226,7 +228,7 @@ Then add the configured ready tag, by default `Terraform-Ready`.
 
 The output is `agent-task-<id>.tf.json`. Terraform JSON configuration is native Terraform, not a plan/state file. A controlled JSON renderer can create only approved module compositions and provider/version configuration; the model cannot emit resource blocks, scripts, alternate module sources, or raw HCL. Literal interpolation sequences are escaped; module-output expressions are constructed only from declared catalog outputs.
 
-Every module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Required profile tags/location/subscription cannot be overridden by the request. The runtime does not run HCL linting or Terraform commands.
+Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags/location/subscription cannot be overridden by the request. The runtime does not run HCL linting or Terraform commands.
 
 ## Module indexing
 
@@ -243,9 +245,9 @@ For each new request fingerprint, the reader App resolves the latest branch comm
 
 The wildcard discovers only immediate children of `modules` with their own `.tf` or `.tf.json` files at that resolved SHA. It does not recursively discover deeper modules. Automatic discovery excludes any path component named `example`, `examples`, `test`, or `tests` (case-insensitive), plus hidden components. Exact directory entries still work and can be mixed with wildcards; overlapping matches are deduplicated. Recursive/embedded wildcards are not supported, and every selector must match at least one module or catalog creation fails explicitly.
 
-On first use of a resolved catalog, the reader App downloads that pinned repository snapshot. The agent parses actual Terraform definitions for inputs, defaults, constraints, outputs, and dependencies; bounded README excerpts provide discovery context. The catalog contains concrete module paths, never wildcard source URLs.
+On first use of a resolved catalog, the reader App downloads that pinned repository snapshot. The agent parses each selected module's Terraform definitions for inputs, defaults, constraints, outputs, and provider requirements; bounded README excerpts provide discovery context. The catalog contains concrete module paths, never wildcard source URLs.
 
-Local dependencies must stay inside the repository. Remote nested module sources must use that same repository and approved commit. External or unpinned nested sources block catalog approval. Indexing parses text only; it does not execute Terraform or module scripts.
+The source restriction applies only to module calls in the generated code. Dependencies declared inside approved platform modules may use local paths, other Git repositories, or Terraform Registry modules such as `Azure/avm-utl-interfaces/azure`. The agent does not traverse, validate, rewrite, or pin those dependencies; their review and validation belong to platform-module maintainers and GitHub workflows. Indexing parses text only; it does not execute Terraform or module scripts.
 
 The catalog is cached immutably in Blob Storage using the resolved commit and configured selectors as its key; cached module paths are checked against that selector scope. Updating `module_branch`, an explicit `module_commit`, or `module_directories` in tfvars requires apply and changes selection policy. New branch commits are selected by subsequent new request fingerprints without another Terraform deployment. Inaccessible repositories/branches, unmatched selectors, and incorrectly configured catalog paths are configuration/access failures, not claims that a workload module is missing.
 
@@ -258,6 +260,7 @@ The catalog is cached immutably in Blob Storage using the resolved commit and co
 - Requests are re-read before publishing; superseded queue messages do not publish.
 - The queue retries up to five deliveries. A poison handler reports final failure. Lost enqueues are recovered after five minutes; interrupted processing/retry records are reconciled after thirty minutes.
 - Status is written as an idempotent Boards comment. Existing process states are not changed and tasks are not automatically closed.
+- The rich-text parsing fix and generated-source-only policy update advance the request-policy version so earlier outcomes/cached compositions are not reused. After deploying the updated app, re-add the ready tag to retry a previously rejected task, including one blocked by a platform module's external dependency. No description rewrite, module-repository change, or Table Storage deletion is needed for that retry.
 - The ready tag is removed on publication, rejection, or final failure. Correct the issue and re-add the tag to retry the same snapshot. If the fix requires a newer module branch commit, edit the request or create a new task before requeueing.
 - `PR created` means publication succeeded, **not** that validation passed. The app does not wait for or poll GitHub checks.
 
