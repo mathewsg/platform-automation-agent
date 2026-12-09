@@ -5,7 +5,7 @@ variable "subscription_id" {
 
 variable "tenant_id" {
   type        = string
-  description = "Entra tenant shared by the Azure subscription and Azure DevOps organization."
+  description = "Entra tenant for the Azure subscription hosting the agent."
 }
 
 variable "location" {
@@ -53,6 +53,22 @@ variable "maximum_function_instances" {
   }
 }
 
+variable "function_bootstrap_only" {
+  type        = bool
+  default     = true
+  description = "Fresh deployments first create the Function App and explicitly enable SCM publishing without uploading code. Set false after bootstrap and keep false thereafter."
+}
+
+variable "deployment_revision" {
+  type        = number
+  default     = 1
+  description = "Increment to retry publishing identical source. Revision 0 preserves the pre-revision ZIP filename for recovery of an existing failed deployment."
+  validation {
+    condition     = var.deployment_revision >= 0 && floor(var.deployment_revision) == var.deployment_revision
+    error_message = "deployment_revision must be a nonnegative integer."
+  }
+}
+
 variable "model" {
   description = "Model/version/placement and quota approved for the selected Azure region. Capacity units are model-specific."
   type = object({
@@ -70,7 +86,7 @@ variable "model" {
 
 variable "azure_devops_organization_url" {
   type        = string
-  description = "Existing Azure DevOps Services organization connected to tenant_id."
+  description = "Existing Azure DevOps Services organization. The DevOps PAT must be scoped to this organization."
   validation {
     condition     = can(regex("^https://dev\\.azure\\.com/[A-Za-z0-9_.-]+/?$", var.azure_devops_organization_url))
     error_message = "Use https://dev.azure.com/your-organization."
@@ -80,6 +96,18 @@ variable "azure_devops_organization_url" {
 variable "azure_devops_project" {
   type        = string
   description = "Existing Azure DevOps project containing requests."
+}
+
+variable "azure_devops_token" {
+  description = "Separate organization-scoped Azure DevOps PAT in a local file, with Work Items read/write and project access. Uses a write-only Key Vault argument; increment token_version on rotation."
+  type = object({
+    token_file    = string
+    token_version = optional(number, 1)
+  })
+  validation {
+    condition     = var.azure_devops_token.token_version >= 1 && floor(var.azure_devops_token.token_version) == var.azure_devops_token.token_version && can(regex("^[^[:space:]]+$", trimspace(file(pathexpand(var.azure_devops_token.token_file)))))
+    error_message = "Supply an existing file containing one nonempty Azure DevOps PAT and a positive integer token_version."
+  }
 }
 
 variable "work_item_type" {
@@ -108,22 +136,34 @@ variable "poll_schedule" {
 
 variable "module_commit" {
   type        = string
-  description = "Approved full commit SHA in mathewsg/plat-terraform-modules."
+  default     = null
+  description = "Optional full commit SHA override. If null, resolve module_branch once per new request and persist that SHA for retries."
   validation {
-    condition     = can(regex("^[0-9a-fA-F]{40}$", var.module_commit))
-    error_message = "Use a full 40-character commit SHA, not a branch or tag."
+    condition     = var.module_commit == null ? true : can(regex("^[0-9a-fA-F]{40}$", var.module_commit))
+    error_message = "Use null for branch tracking or a full 40-character commit SHA."
+  }
+}
+
+variable "module_branch" {
+  type        = string
+  default     = "main"
+  nullable    = false
+  description = "Approved module-repository branch to resolve for new requests when module_commit is null. Newly merged commits are automatically trusted."
+  validation {
+    condition     = length(trimspace(var.module_branch)) > 0 && var.module_branch == trimspace(var.module_branch)
+    error_message = "Supply a nonempty branch name without surrounding whitespace."
   }
 }
 
 variable "module_directories" {
   type        = set(string)
-  description = "Verified reusable-module directories at module_commit; use . for the repository root. Do not list examples/tests."
+  description = "Approved directories or trailing /* selectors at the request's resolved commit. Wildcards discover immediate child modules, excluding example/test/hidden folders; use . for the repository root."
   validation {
     condition = length(var.module_directories) > 0 && alltrue([
       for directory in var.module_directories :
-      directory == "." || (can(regex("^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*$", directory)) && !strcontains(directory, ".."))
+      directory == "." || (can(regex("^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*(/[*])?$", directory)) && !strcontains(directory, ".."))
     ])
-    error_message = "List at least one approved relative module directory without traversal."
+    error_message = "List at least one approved relative directory or trailing /* selector without traversal; recursive or embedded wildcards are not supported."
   }
 }
 
@@ -153,31 +193,15 @@ variable "deployment_profiles" {
   }
 }
 
-variable "github_catalog_app" {
-  description = "Read-only module-reader GitHub App. The PEM is read locally into a write-only Key Vault argument, not persisted as a Terraform secret value."
+variable "github_token" {
+  description = "One fine-grained PAT in a local file, selecting the module repository and approved targets with Contents/Pull requests read-write. File contents use a write-only Key Vault argument; increment token_version on rotation."
   type = object({
-    app_id           = number
-    installation_id  = number
-    private_key_file = string
-    key_version      = optional(number, 1)
+    token_file    = string
+    token_version = optional(number, 1)
   })
   validation {
-    condition     = var.github_catalog_app.app_id > 0 && floor(var.github_catalog_app.app_id) == var.github_catalog_app.app_id && var.github_catalog_app.installation_id > 0 && floor(var.github_catalog_app.installation_id) == var.github_catalog_app.installation_id && fileexists(pathexpand(var.github_catalog_app.private_key_file))
-    error_message = "Supply positive App/installation IDs and an existing private-key PEM file."
-  }
-}
-
-variable "github_publisher_app" {
-  description = "Separate GitHub App with Contents/PR write access only to approved workload repositories. Increment key_version when rotating its PEM."
-  type = object({
-    app_id           = number
-    installation_id  = number
-    private_key_file = string
-    key_version      = optional(number, 1)
-  })
-  validation {
-    condition     = var.github_publisher_app.app_id > 0 && floor(var.github_publisher_app.app_id) == var.github_publisher_app.app_id && var.github_publisher_app.installation_id > 0 && floor(var.github_publisher_app.installation_id) == var.github_publisher_app.installation_id && fileexists(pathexpand(var.github_publisher_app.private_key_file))
-    error_message = "Supply positive App/installation IDs and an existing private-key PEM file."
+    condition     = var.github_token.token_version >= 1 && floor(var.github_token.token_version) == var.github_token.token_version && can(regex("^[^[:space:]]+$", trimspace(file(pathexpand(var.github_token.token_file)))))
+    error_message = "Supply an existing file containing one nonempty PAT and a positive integer token_version."
   }
 }
 

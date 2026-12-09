@@ -1,36 +1,37 @@
 """Read authorized Azure DevOps requests and report publication outcomes.
 
-The runtime uses managed-identity bearer tokens, queries a bounded batch of
-ready tasks, and rechecks project/type before processing an individual ID.
+The runtime uses a dedicated Azure DevOps PAT over HTTPS Basic authentication,
+queries a bounded batch of ready tasks, and rechecks project/type before processing
+an individual ID.
 Completion comments are deduplicated and task revisions protect tag updates;
 standard Boards process states are deliberately left unchanged.
 """
 
+import base64
 import html
 from urllib.parse import quote
-
-from azure.core.credentials import TokenCredential
 
 from .config import Settings
 from .errors import IntegrationError
 from .http import Http, json_object
 from .models import WorkItem
 
-ADO_SCOPE = "499b84ac-1321-427f-aa17-267ca6975798/.default"
-
-
 class Boards:
     """Encapsulate Work Item Tracking REST calls for one configured project."""
 
-    def __init__(self, http: Http, credential: TokenCredential, settings: Settings) -> None:
+    def __init__(self, http: Http, settings: Settings) -> None:
         self.http = http
-        self.credential = credential
         self.settings = settings
         self.base = f"{settings.ado_url}/{quote(settings.ado_project, safe='')}/_apis/wit"
 
     def _headers(self) -> dict[str, str]:
-        """Request the Azure DevOps audience, not an Azure Resource Manager token."""
-        return {"Authorization": f"Bearer {self.credential.get_token(ADO_SCOPE).token}"}
+        """Encode an empty username and the DevOps PAT as required by its REST API.
+
+        Base64 is transport formatting, not encryption; requests use HTTPS.
+        This credential is separate from the GitHub PAT and Azure managed identity.
+        """
+        encoded = base64.b64encode(f":{self.settings.ado_token}".encode("utf-8")).decode("ascii")
+        return {"Authorization": f"Basic {encoded}"}
 
     def ready_items(self) -> list[WorkItem]:
         """Fetch up to 50 candidate tasks, then batch-load required request fields.

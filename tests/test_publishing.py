@@ -10,7 +10,7 @@ import base64
 import hashlib
 import json
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import requests
 
@@ -199,6 +199,65 @@ class ArchiveDownloadTests(unittest.TestCase):
             github.archive("example/modules", "a" * 40)
         self.assertTrue(raised.exception.retryable)
         self.assertNotIn("test-only-token", str(raised.exception))
+
+
+class BranchResolutionTests(unittest.TestCase):
+    """Require a full immutable commit from the requested GitHub branch reference."""
+
+    def test_branch_head_lookup_returns_a_full_sha(self):
+        github = GitHub(Mock(), "test-only-reader-token", write=False)
+        with patch.object(
+            github, "get", return_value={"object": {"type": "commit", "sha": "A" * 40}}
+        ) as get:
+            self.assertEqual(github.branch_commit("example/modules", "main"), "a" * 40)
+        get.assert_called_once_with("example/modules", "/git/ref/heads/main")
+
+    def test_non_commit_or_malformed_reference_fails_without_a_fallback(self):
+        github = GitHub(Mock(), "test-only-reader-token", write=False)
+        for reference in (
+            {"object": {"type": "tag", "sha": "a" * 40}},
+            {"object": {"type": "commit", "sha": "main"}},
+            {"message": "No reference"},
+        ):
+            with self.subTest(reference=reference), patch.object(github, "get", return_value=reference):
+                with self.assertRaises(IntegrationError):
+                    github.branch_commit("example/modules", "main")
+
+
+class TokenAuthenticationTests(unittest.TestCase):
+    """Check direct bearer authentication without App JWT/token exchange."""
+
+    def test_reader_and_publisher_share_the_configured_token_without_app_exchange(self):
+        http = Mock()
+        http.request.side_effect = [response({}), response({}, 201)]
+        reader = GitHub(http, "test-only-shared-token", write=False)
+        publisher = GitHub(http, "test-only-shared-token", write=True)
+        reader.request("GET", "example/modules", "/git/ref/heads/main").close()
+        publisher.request(
+            "POST", "example/workloads", "/git/refs", accepted=(201,),
+            json={"ref": "refs/heads/automation/test", "sha": "a" * 40},
+        ).close()
+        self.assertEqual(http.request.call_count, 2)
+        read_call, write_call = http.request.call_args_list
+        self.assertEqual(read_call.args[1], "https://api.github.com/repos/example/modules/git/ref/heads/main")
+        self.assertEqual(read_call.kwargs["headers"]["Authorization"], "Bearer test-only-shared-token")
+        self.assertEqual(write_call.args[1], "https://api.github.com/repos/example/workloads/git/refs")
+        self.assertEqual(write_call.kwargs["headers"]["Authorization"], "Bearer test-only-shared-token")
+
+    def test_reader_cannot_mutate_repositories_even_with_a_token(self):
+        http = Mock()
+        reader = GitHub(http, "test-only-reader-token", write=False)
+        with self.assertRaisesRegex(IntegrationError, "module-reader client cannot modify"):
+            reader.request("POST", "example/modules", "/git/refs")
+        http.request.assert_not_called()
+
+    def test_rejected_token_does_not_fall_back_to_another_credential(self):
+        http = Mock()
+        http.request.side_effect = IntegrationError("GitHub returned HTTP 401.")
+        reader = GitHub(http, "test-only-expired-token", write=False)
+        with self.assertRaisesRegex(IntegrationError, "HTTP 401"):
+            reader.get("example/modules")
+        http.request.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-"""Authenticate GitHub Apps and publish recoverable, restricted Terraform PRs.
+"""Use a scoped GitHub PAT and publish recoverable, restricted Terraform PRs.
 
-GitHub handles scoped installation tokens and repository API calls. Publisher
+GitHub sends the shared token supplied through Key Vault. Publisher
 uses the Git data API instead of a local clone, protects dedicated destination
 paths and human edits, and records mutation proofs through a storage callback.
 Neither component merges PRs or checks GitHub validation results.
@@ -8,17 +8,13 @@ Neither component merges PRs or checks GitHub validation results.
 
 import base64
 import hashlib
-import threading
-import time
+import re
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Callable
 from urllib.parse import quote
 
-import jwt
 import requests
 
-from .config import GitHubApp
 from .errors import IntegrationError, RejectedRequest
 from .http import Http, json_object
 
@@ -26,57 +22,18 @@ API = "https://api.github.com"
 
 
 class GitHub:
-    """Use one App identity with repository-scoped, short-lived token caching."""
+    """Use one PAT whose repository permissions are configured in GitHub.
 
-    def __init__(self, http: Http, app: GitHubApp, *, write: bool) -> None:
+    The application cannot reduce a PAT's server-side scopes. The shared token
+    must select both module and target repositories; write=False constrains the
+    reader client, not the credential outside this application.
+    Expired/revoked tokens fail explicitly; there is no broader credential fallback.
+    """
+
+    def __init__(self, http: Http, token: str, *, write: bool) -> None:
         self.http = http
-        self.app = app
+        self._token = token
         self.write = write
-        self._tokens: dict[str, tuple[str, float]] = {}
-        self._lock = threading.Lock()
-
-    def _token(self, repository: str) -> str:
-        """Mint or reuse a token limited to this repository and client role.
-
-        The signed App JWT authenticates token creation; repository operations
-        use the returned installation token. A lock avoids concurrent refreshes,
-        and the expiry margin renews tokens before a request reaches their limit.
-        """
-        with self._lock:
-            cached = self._tokens.get(repository.casefold())
-            if cached and cached[1] > time.time() + 60:
-                return cached[0]
-            now = int(time.time())
-            try:
-                # Allow small clock skew while keeping the JWT within ten minutes.
-                signature = jwt.encode(
-                    {"iat": now - 60, "exp": now + 540, "iss": str(self.app.app_id)},
-                    self.app.private_key,
-                    algorithm="RS256",
-                )
-            except jwt.PyJWTError as error:
-                raise IntegrationError("GitHub App private key could not sign an access request.") from error
-            permissions = {"contents": "write" if self.write else "read"}
-            if self.write:
-                permissions["pull_requests"] = "write"
-            result = json_object(
-                self.http.request(
-                    "POST",
-                    f"{API}/app/installations/{self.app.installation_id}/access_tokens",
-                    service="GitHub installation authentication",
-                    accepted=(201,),
-                    headers=self._headers(signature),
-                    json={"repositories": [repository.split("/")[1]], "permissions": permissions},
-                ),
-                "GitHub installation authentication",
-            )
-            token = result.get("token")
-            expires = result.get("expires_at")
-            if not isinstance(token, str) or not isinstance(expires, str):
-                raise IntegrationError("GitHub installation response is missing token metadata.")
-            expiry = datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp()
-            self._tokens[repository.casefold()] = (token, expiry)
-            return token
 
     @staticmethod
     def _headers(token: str) -> dict[str, str]:
@@ -92,8 +49,8 @@ class GitHub:
     ) -> requests.Response:
         """Call a repository endpoint without granting reader clients mutations.
 
-        Token creation uses the separate App authentication endpoint; this guard
-        applies to repository operations even if a reader credential is misused.
+        The reader guard rejects mutations even if its PAT was accidentally
+        granted excessive permissions. GitHub enforces repository/token access.
         """
         if method != "GET" and not self.write:
             raise IntegrationError("The module-reader client cannot modify repositories.")
@@ -101,13 +58,29 @@ class GitHub:
             method,
             f"{API}/repos/{repository}{path}",
             service="GitHub",
-            headers=self._headers(self._token(repository)),
+            headers=self._headers(self._token),
             **kwargs,
         )
 
     def get(self, repository: str, path: str = "", **kwargs: Any) -> dict[str, Any]:
         """Read object endpoints; list endpoints must use their own shape handling."""
         return json_object(self.request("GET", repository, path, **kwargs), "GitHub")
+
+    def branch_commit(self, repository: str, branch: str) -> str:
+        """Resolve a branch once; callers persist the full SHA before using it.
+
+        A missing/inaccessible branch is an integration error, never a reason to
+        fall back to another revision. Encoding keeps branch names inside the
+        reference path rather than allowing request-URL parameters.
+        """
+        reference = self.get(repository, f"/git/ref/heads/{quote(branch, safe='/')}")
+        target = reference.get("object")
+        if not isinstance(target, dict) or target.get("type") != "commit":
+            raise IntegrationError("GitHub module branch did not resolve to a commit reference.")
+        commit = target.get("sha")
+        if not isinstance(commit, str) or re.fullmatch(r"[0-9a-fA-F]{40}", commit) is None:
+            raise IntegrationError("GitHub module branch returned an invalid full commit SHA.")
+        return commit.lower()
 
     def archive(self, repository: str, commit: str) -> bytes:
         """Stream a bounded pinned snapshot without saving a checkout to disk.

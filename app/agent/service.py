@@ -9,13 +9,14 @@ versus queue retries; the model never controls that decision.
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 
 from pydantic import ValidationError
 
 from .boards import Boards
-from .catalog import Catalog, build_catalog
-from .config import Settings
+from .catalog import Catalog, build_catalog, resolve_module_directories
+from .config import MODULE_REPOSITORY, Settings
 from .errors import IntegrationError, RejectedRequest
 from .github import GitHub, Publisher
 from .models import GenerationPlan, QueueMessage, parse_request
@@ -53,15 +54,41 @@ class Agent:
             if self.storage.schedule(message):
                 LOG.info("Queued task %s request %s.", item.id, message.fingerprint[:12])
 
-    def _catalog(self) -> Catalog:
-        """Reuse only a catalog matching the approved commit and directory set.
+    def _module_commit(self, claim: Claim) -> str:
+        """Pin an explicit commit or the current branch head to this request.
+
+        Checkpoint before indexing or model calls. The request fingerprint marks
+        which saved SHA belongs to this snapshot, so retries reuse it while an
+        edited/new request resolves the branch again. Corrupt saved pins fail
+        rather than silently drifting to a newer main commit.
+        """
+        fingerprint = claim.message.fingerprint
+        if claim.record.get("ModuleFingerprint") == fingerprint:
+            commit = claim.record.get("ModuleCommit")
+            if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+                raise IntegrationError("Persisted request module commit is invalid.")
+            if self.settings.module_commit is not None and commit != self.settings.module_commit:
+                raise IntegrationError("Persisted request module commit differs from the configured pin.")
+            return commit
+        commit = self.settings.module_commit
+        if commit is None:
+            commit = self.catalog_github.branch_commit(MODULE_REPOSITORY, self.settings.module_branch)
+        self.storage.checkpoint(claim, {
+            "ModuleFingerprint": fingerprint,
+            "ModuleCommit": commit,
+        })
+        return commit
+
+    def _catalog(self, commit: str) -> Catalog:
+        """Reuse only a catalog matching the request's commit and selector scope.
 
         The versioned blob key makes approved catalog changes explicit. Corrupt
         or mismatched cached data fails closed instead of silently falling back
-        to another repository revision.
+        to another repository revision. Wildcards resolve to concrete module
+        paths; cached keys must remain inside the original selector scope.
         """
         paths = hashlib.sha256(json.dumps(self.settings.module_directories).encode()).hexdigest()
-        key = f"v1/catalog/{self.settings.module_commit}/{paths}.json"
+        key = f"v1/catalog/{commit}/{paths}.json"
         cached = self.storage.read_blob(key)
         if cached is not None:
             try:
@@ -69,13 +96,15 @@ class Agent:
             except ValidationError as error:
                 raise IntegrationError("Persisted module catalog is invalid; administrator action is required.") from error
             if (
-                catalog.commit != self.settings.module_commit
-                or set(catalog.modules) != set(self.settings.module_directories)
+                catalog.commit != commit
+                or set(catalog.modules) != set(resolve_module_directories(
+                    self.settings.module_directories, set(catalog.modules)
+                ))
             ):
                 raise IntegrationError("Persisted catalog does not match the approved commit/directories.")
             return catalog
         catalog = build_catalog(
-            self.catalog_github, self.settings.module_commit, self.settings.module_directories
+            self.catalog_github, commit, self.settings.module_directories
         )
         self.storage.write_blob(key, catalog.model_dump_json().encode())
         return catalog
@@ -125,7 +154,8 @@ class Agent:
             raise RejectedRequest("The destination repository is not in the administrator allowlist.")
         if request.deployment_profile not in self.settings.profiles:
             raise RejectedRequest("The deployment profile is not configured.", "Needs information")
-        catalog = self._catalog()
+        commit = self._module_commit(claim)
+        catalog = self._catalog(commit)
         # Explicit missing paths can be reported without spending a model request.
         missing = set(request.required_module_paths) - catalog.modules.keys()
         if missing:
@@ -135,7 +165,10 @@ class Agent:
             )
         profile = self.settings.profiles[request.deployment_profile]
         # Snapshot-keyed plans keep retry output stable even if the model varies.
-        plan_key = f"v1/requests/{self.storage.partition}/{message.task_id}/{message.fingerprint}.json"
+        plan_key = (
+            f"v2/requests/{self.storage.partition}/{message.task_id}/"
+            f"{message.fingerprint}/{commit}.json"
+        )
         cached = self.storage.read_blob(plan_key)
         if cached is not None:
             try:
@@ -170,7 +203,8 @@ class Agent:
             message.task_id,
             message.fingerprint,
             "PR created",
-            f"{publication.url} . Publication succeeded; the agent has not validated or applied the code. "
+            f"{publication.url} . Module commit: {commit}. "
+            "Publication succeeded; the agent has not validated or applied the code. "
             "GitHub workflows and reviewers own validation and approval.",
         )
         self.storage.complete(claim, "PR created" if current else "Superseded")

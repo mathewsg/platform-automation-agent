@@ -8,11 +8,12 @@ locals {
   package_hash = sha256(join("", [
     for filename in local.app_files : "${filename}:${filesha256("${local.app_directory}/${filename}")};"
   ]))
+  package_revision_suffix = var.deployment_revision == 0 ? "" : "-r${var.deployment_revision}"
 }
 
 data "archive_file" "function" {
   type        = "zip"
-  output_path = "${path.module}/.terraform/agent-${local.package_hash}.zip"
+  output_path = "${path.module}/.terraform/agent-${local.package_hash}${local.package_revision_suffix}.zip"
   dynamic "source" {
     for_each = toset(local.app_files)
     content {
@@ -41,11 +42,12 @@ resource "azurerm_linux_function_app" "agent" {
   storage_account_access_key                     = azurerm_storage_account.host.primary_access_key
   functions_extension_version                    = "~4"
   https_only                                     = true
+  public_network_access_enabled                  = true
   builtin_logging_enabled                        = false
   ftp_publish_basic_authentication_enabled       = false
   webdeploy_publish_basic_authentication_enabled = true
   key_vault_reference_identity_id                = azurerm_user_assigned_identity.agent.id
-  zip_deploy_file                                = data.archive_file.function.output_path
+  zip_deploy_file                                = var.function_bootstrap_only ? null : data.archive_file.function.output_path
   tags                                           = local.tags
 
   identity {
@@ -66,37 +68,34 @@ resource "azurerm_linux_function_app" "agent" {
   }
 
   app_settings = {
-    FUNCTIONS_WORKER_RUNTIME            = "python"
-    SCM_DO_BUILD_DURING_DEPLOYMENT      = "true"
-    ENABLE_ORYX_BUILD                   = "true"
-    AZURE_CLIENT_ID                     = azurerm_user_assigned_identity.agent.client_id
-    POLL_SCHEDULE                       = var.poll_schedule
-    ADO_ORGANIZATION_URL                = trimsuffix(var.azure_devops_organization_url, "/")
-    ADO_PROJECT                         = var.azure_devops_project
-    ADO_READY_TAG                       = var.ready_tag
-    ADO_WORK_ITEM_TYPE                  = var.work_item_type
-    ADO_REQUEST_FIELD                   = var.request_field
-    MODULE_COMMIT                       = lower(var.module_commit)
-    MODULE_DIRECTORIES_JSON             = jsonencode(sort(tolist(var.module_directories)))
-    ALLOWED_REPOSITORIES_JSON           = jsonencode(sort(tolist(var.allowed_target_repositories)))
-    DEPLOYMENT_PROFILES_JSON            = jsonencode(var.deployment_profiles)
-    GITHUB_CATALOG_APP_ID               = tostring(var.github_catalog_app.app_id)
-    GITHUB_CATALOG_INSTALLATION_ID      = tostring(var.github_catalog_app.installation_id)
-    GITHUB_CATALOG_PRIVATE_KEY_BASE64   = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.catalog_key.id})"
-    GITHUB_PUBLISHER_APP_ID             = tostring(var.github_publisher_app.app_id)
-    GITHUB_PUBLISHER_INSTALLATION_ID    = tostring(var.github_publisher_app.installation_id)
-    GITHUB_PUBLISHER_PRIVATE_KEY_BASE64 = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.publisher_key.id})"
-    FOUNDRY_ENDPOINT                    = "https://${azurerm_cognitive_account.foundry.custom_subdomain_name}.openai.azure.com/openai/v1"
-    FOUNDRY_MODEL_DEPLOYMENT            = azurerm_cognitive_deployment.planner.name
-    AGENT_BLOB_ENDPOINT                 = azurerm_storage_account.agent.primary_blob_endpoint
-    AGENT_QUEUE_ENDPOINT                = azurerm_storage_account.agent.primary_queue_endpoint
-    AGENT_TABLE_ENDPOINT                = azurerm_storage_account.agent.primary_table_endpoint
-    WORK_QUEUE_NAME                     = local.work_queue_name
-    STATE_TABLE_NAME                    = local.state_table_name
-    CATALOG_CONTAINER_NAME              = local.catalog_container
-    AgentStorage__queueServiceUri       = azurerm_storage_account.agent.primary_queue_endpoint
-    AgentStorage__credential            = "managedidentity"
-    AgentStorage__clientId              = azurerm_user_assigned_identity.agent.client_id
+    FUNCTIONS_WORKER_RUNTIME       = "python"
+    SCM_DO_BUILD_DURING_DEPLOYMENT = "true"
+    ENABLE_ORYX_BUILD              = "true"
+    AZURE_CLIENT_ID                = azurerm_user_assigned_identity.agent.client_id
+    POLL_SCHEDULE                  = var.poll_schedule
+    ADO_ORGANIZATION_URL           = trimsuffix(var.azure_devops_organization_url, "/")
+    ADO_PROJECT                    = var.azure_devops_project
+    ADO_TOKEN                      = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.azure_devops_token.id})"
+    ADO_READY_TAG                  = var.ready_tag
+    ADO_WORK_ITEM_TYPE             = var.work_item_type
+    ADO_REQUEST_FIELD              = var.request_field
+    MODULE_COMMIT                  = var.module_commit == null ? "" : lower(var.module_commit)
+    MODULE_BRANCH                  = var.module_branch
+    MODULE_DIRECTORIES_JSON        = jsonencode(sort(tolist(var.module_directories)))
+    ALLOWED_REPOSITORIES_JSON      = jsonencode(sort(tolist(var.allowed_target_repositories)))
+    DEPLOYMENT_PROFILES_JSON       = jsonencode(var.deployment_profiles)
+    GITHUB_TOKEN                   = "@Microsoft.KeyVault(SecretUri=${azurerm_key_vault_secret.github_token.id})"
+    FOUNDRY_ENDPOINT               = "https://${azurerm_cognitive_account.foundry.custom_subdomain_name}.openai.azure.com/openai/v1"
+    FOUNDRY_MODEL_DEPLOYMENT       = azurerm_cognitive_deployment.planner.name
+    AGENT_BLOB_ENDPOINT            = azurerm_storage_account.agent.primary_blob_endpoint
+    AGENT_QUEUE_ENDPOINT           = azurerm_storage_account.agent.primary_queue_endpoint
+    AGENT_TABLE_ENDPOINT           = azurerm_storage_account.agent.primary_table_endpoint
+    WORK_QUEUE_NAME                = local.work_queue_name
+    STATE_TABLE_NAME               = local.state_table_name
+    CATALOG_CONTAINER_NAME         = local.catalog_container
+    AgentStorage__queueServiceUri  = azurerm_storage_account.agent.primary_queue_endpoint
+    AgentStorage__credential       = "managedidentity"
+    AgentStorage__clientId         = azurerm_user_assigned_identity.agent.client_id
   }
 
   depends_on = [
@@ -105,8 +104,18 @@ resource "azurerm_linux_function_app" "agent" {
     azurerm_role_assignment.inference,
     azapi_resource.catalog,
     azapi_resource.queue,
-    azapi_resource.state,
-    azuredevops_project_permissions.agent,
-    azuredevops_area_permissions.agent
+    azapi_resource.state
   ]
+}
+
+# The provider's create path does not explicitly enable SCM when its flag is true.
+# Bootstrap must finish this ARM update before the second apply uploads the ZIP.
+resource "azapi_update_resource" "scm_publishing_auth" {
+  type        = "Microsoft.Web/sites/basicPublishingCredentialsPolicies@2023-12-01"
+  resource_id = "${azurerm_linux_function_app.agent.id}/basicPublishingCredentialsPolicies/scm"
+  body = {
+    properties = {
+      allow = true
+    }
+  }
 }

@@ -1,8 +1,14 @@
 provider "azurerm" {
   subscription_id = var.subscription_id
   tenant_id       = var.tenant_id
+  # Data storage deliberately disallows shared-key authentication.
+  storage_use_azuread = true
 
   features {
+    # Account infrastructure uses ARM; runtime connectivity is configured separately.
+    storage {
+      data_plane_available = false
+    }
     key_vault {
       purge_soft_delete_on_destroy          = false
       purge_soft_deleted_secrets_on_destroy = false
@@ -60,6 +66,7 @@ resource "azurerm_storage_account" "host" {
   account_tier                    = "Standard"
   account_replication_type        = "LRS"
   min_tls_version                 = "TLS1_2"
+  shared_access_key_enabled       = true
   allow_nested_items_to_be_public = false
   public_network_access_enabled   = true
   tags                            = local.tags
@@ -118,15 +125,16 @@ resource "azurerm_role_assignment" "agent_storage" {
 }
 
 resource "azurerm_key_vault" "agent" {
-  name                       = "kv-${local.name}"
-  resource_group_name        = azurerm_resource_group.agent.name
-  location                   = var.location
-  tenant_id                  = var.tenant_id
-  sku_name                   = "standard"
-  rbac_authorization_enabled = true
-  purge_protection_enabled   = true
-  soft_delete_retention_days = 90
-  tags                       = local.tags
+  name                          = "kv-${local.name}"
+  resource_group_name           = azurerm_resource_group.agent.name
+  location                      = var.location
+  tenant_id                     = var.tenant_id
+  sku_name                      = "standard"
+  rbac_authorization_enabled    = true
+  public_network_access_enabled = true
+  purge_protection_enabled      = true
+  soft_delete_retention_days    = 90
+  tags                          = local.tags
 }
 
 resource "azurerm_role_assignment" "deployer_secrets" {
@@ -142,22 +150,22 @@ resource "azurerm_role_assignment" "agent_secrets" {
   principal_type       = "ServicePrincipal"
 }
 
-resource "azurerm_key_vault_secret" "catalog_key" {
-  name             = "github-catalog-private-key"
+resource "azurerm_key_vault_secret" "github_token" {
+  name             = "github-token"
   key_vault_id     = azurerm_key_vault.agent.id
-  value_wo         = base64encode(file(pathexpand(var.github_catalog_app.private_key_file)))
-  value_wo_version = var.github_catalog_app.key_version
-  content_type     = "application/x-pem-file;base64"
+  value_wo         = trimspace(file(pathexpand(var.github_token.token_file)))
+  value_wo_version = var.github_token.token_version
+  content_type     = "text/plain"
   tags             = local.tags
   depends_on       = [azurerm_role_assignment.deployer_secrets]
 }
 
-resource "azurerm_key_vault_secret" "publisher_key" {
-  name             = "github-publisher-private-key"
+resource "azurerm_key_vault_secret" "azure_devops_token" {
+  name             = "azure-devops-token"
   key_vault_id     = azurerm_key_vault.agent.id
-  value_wo         = base64encode(file(pathexpand(var.github_publisher_app.private_key_file)))
-  value_wo_version = var.github_publisher_app.key_version
-  content_type     = "application/x-pem-file;base64"
+  value_wo         = trimspace(file(pathexpand(var.azure_devops_token.token_file)))
+  value_wo_version = var.azure_devops_token.token_version
+  content_type     = "text/plain"
   tags             = local.tags
   depends_on       = [azurerm_role_assignment.deployer_secrets]
 }
@@ -203,6 +211,9 @@ resource "azurerm_cognitive_deployment" "planner" {
     name     = var.model.sku_name
     capacity = var.model.capacity
   }
+
+  # Foundry rejects concurrent project/model updates on the same account.
+  depends_on = [azurerm_cognitive_account_project.agent]
 }
 
 resource "azurerm_role_assignment" "inference" {

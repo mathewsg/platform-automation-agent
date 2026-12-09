@@ -14,14 +14,16 @@ import json
 import tarfile
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import requests
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import UpdateMode
 
+from agent.boards import Boards
 from agent.catalog import Catalog, Module, Variable, build_catalog, module_source
-from agent.config import GitHubApp, Settings
+from agent.config import Settings, is_module_directory_selector
 from agent.errors import IntegrationError, RejectedRequest
 from agent.github import Publication, Publisher
 from agent.models import (
@@ -40,15 +42,15 @@ PROFILE = DeploymentProfile(
 
 
 def settings():
-    """Provide isolated configuration whose dummy keys never reach authentication."""
+    """Provide isolated configuration with fictional service-specific PATs."""
     return Settings(
         client_id="test-client", ado_url="https://dev.azure.com/example",
-        ado_project="Example", ready_tag="Terraform-Ready", work_item_type="Task",
+        ado_project="Example", ado_token="test-only-azure-devops-token",
+        ready_tag="Terraform-Ready", work_item_type="Task",
         request_field="System.Description", module_commit=COMMIT,
         module_directories=("modules/group",),
         allowed_repositories=frozenset({"example/workloads"}),
-        profiles={"dev": PROFILE}, catalog_app=GitHubApp(1, 1, "test-only"),
-        publisher_app=GitHubApp(2, 2, "test-only"),
+        profiles={"dev": PROFILE}, github_token="test-only-github-token",
         foundry_endpoint="https://example.openai.azure.com/openai/v1",
         model_deployment="planner", blob_endpoint="https://example.blob.core.windows.net",
         queue_endpoint="https://example.queue.core.windows.net",
@@ -119,6 +121,68 @@ def response(value, status=200):
     result._content_consumed = True
     result.headers["Content-Type"] = "application/json"
     return result
+
+
+class BoardsTokenTests(unittest.TestCase):
+    """Verify PAT authentication on real Boards read/reporting code paths."""
+
+    def setUp(self):
+        self.settings = settings()
+        self.http = Mock()
+        self.boards = Boards(self.http, self.settings)
+
+    def assert_devops_authorization(self, call):
+        authorization = call.kwargs["headers"]["Authorization"]
+        scheme, encoded = authorization.split(" ", 1)
+        self.assertEqual(scheme, "Basic")
+        self.assertEqual(
+            base64.b64decode(encoded).decode("utf-8"), f":{self.settings.ado_token}"
+        )
+        self.assertNotEqual(
+            base64.b64decode(encoded).decode("utf-8"), f":{self.settings.github_token}"
+        )
+
+    def test_query_and_batch_reads_use_the_devops_pat(self):
+        self.http.request.side_effect = [
+            response({"workItems": [{"id": 42}]}),
+            response({"value": [item().model_dump()]}),
+        ]
+        self.assertEqual([entry.id for entry in self.boards.ready_items()], [42])
+        self.assertEqual(self.http.request.call_count, 2)
+        for call in self.http.request.call_args_list:
+            self.assert_devops_authorization(call)
+            self.assertEqual(call.args[0], "POST")
+
+    def test_comment_and_tag_updates_keep_pat_auth_and_revision_protection(self):
+        request = item()
+        fingerprint = request.fingerprint(
+            self.settings.request_field, self.settings.policy_revision
+        )
+        self.http.request.side_effect = [
+            response(request.model_dump()),
+            response({"comments": []}),
+            response({"id": 1}, 201),
+            response(request.model_dump()),
+            response(request.model_dump()),
+        ]
+        self.assertTrue(self.boards.finish(42, fingerprint, "PR created", "Fixture PR"))
+        calls = self.http.request.call_args_list
+        self.assertEqual(len(calls), 5)
+        for call in calls:
+            self.assert_devops_authorization(call)
+        self.assertNotIn("Content-Type", calls[0].kwargs["headers"])
+        self.assertEqual(calls[-1].args[0], "PATCH")
+        self.assertEqual(calls[-1].kwargs["headers"]["Content-Type"], "application/json-patch+json")
+        self.assertEqual(calls[-1].kwargs["json"], [
+            {"op": "test", "path": "/rev", "value": request.rev},
+            {"op": "add", "path": "/fields/System.Tags", "value": "existing"},
+        ])
+
+    def test_rejected_pat_does_not_fall_back_to_managed_identity(self):
+        self.http.request.side_effect = IntegrationError("Azure DevOps returned HTTP 401.")
+        with self.assertRaisesRegex(IntegrationError, "HTTP 401"):
+            self.boards.get(42)
+        self.http.request.assert_called_once()
 
 
 class RequestAndRenderingTests(unittest.TestCase):
@@ -243,8 +307,56 @@ class CatalogTests(unittest.TestCase):
         github.archive.return_value = self.archive({
             "modules/group/main.tf": 'module "external" { source = "other/module/azurerm" }'
         })
-        with self.assertRaisesRegex(IntegrationError, "outside the approved"):
-            build_catalog(github, COMMIT, ("modules/group",))
+        for selectors in (("modules/group",), ("modules/*",)):
+            with self.subTest(selectors=selectors), self.assertRaisesRegex(
+                IntegrationError, "outside the approved"
+            ):
+                build_catalog(github, COMMIT, selectors)
+
+    def test_wildcard_discovers_only_immediate_reusable_children_and_deduplicates(self):
+        github = Mock()
+        github.archive.return_value = self.archive({
+            "modules/group/main.tf": 'module "helper" { source = "./internal" }',
+            "modules/group/internal/main.tf": 'output "id" { value = "fixture" }',
+            "modules/network/main.tf.json": '{"output": {"id": {"value": "fixture"}}}',
+            "modules/zgroup/main.tf": 'variable "name" { type = string }',
+            "modules/main.tf": 'variable "parent_only" {}',
+            "modules/documentation/README.md": "Not a Terraform module",
+            "modules/container/deep/main.tf": 'variable "nested_only" {}',
+            "modules/examples/main.tf": "Not parsed as Terraform",
+            "modules/example/main.tf": "Not parsed as Terraform",
+            "modules/tests/main.tf": "Not parsed as Terraform",
+            "modules/Test/main.tf": "Not parsed as Terraform",
+            "modules/.hidden/main.tf": "Not parsed as Terraform",
+            "other/main.tf": 'variable "unapproved" {}',
+        })
+        result = build_catalog(
+            github, COMMIT, ("modules/zgroup", "modules/*", "modules/group")
+        )
+        self.assertEqual(list(result.modules), [
+            "modules/group", "modules/network", "modules/zgroup"
+        ])
+        self.assertEqual(result.modules["modules/network"].outputs, ["id"])
+        self.assertEqual(github.archive.call_args.args[1], COMMIT)
+
+    def test_wildcard_without_matches_fails_even_alongside_an_exact_directory(self):
+        cases = [
+            (("modules/*",), {
+                "modules/main.tf": 'variable "parent_only" {}',
+                "modules/container/deep/main.tf": 'variable "nested_only" {}',
+                "modules/tests/main.tf": 'variable "excluded" {}',
+                "modules/.hidden/main.tf": 'variable "excluded" {}',
+            }),
+            (("modules/group", "missing/*"), {
+                "modules/group/main.tf": 'variable "name" {}',
+            }),
+        ]
+        for selectors, files in cases:
+            with self.subTest(selectors=selectors):
+                github = Mock()
+                github.archive.return_value = self.archive(files)
+                with self.assertRaisesRegex(IntegrationError, "matched no reusable child"):
+                    build_catalog(github, COMMIT, selectors)
 
     def test_bad_directory_is_configuration_error_not_missing_workload_module(self):
         github = Mock()
@@ -269,6 +381,184 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(result.modules["modules/group"].variables["name"].required)
         self.assertEqual(len(result.modules["modules/group"].variables["name"].validations), 1)
         self.assertEqual(result.modules["modules/group"].outputs, ["id"])
+
+
+class ModuleSelectorTests(unittest.TestCase):
+    """Keep the runtime selector boundary narrow and compatible with exact paths."""
+
+    def test_exact_paths_and_single_terminal_wildcards_are_supported(self):
+        for selector in (".", "modules/group", "modules/*", "modules/network/*"):
+            with self.subTest(selector=selector):
+                self.assertTrue(is_module_directory_selector(selector))
+
+    def test_recursive_embedded_and_escaping_patterns_are_rejected(self):
+        for selector in (
+            "*", "modules/**", "modules/*/child", "modules/g*", "modules/?",
+            "modules/[ab]", "../modules/*", "modules/../*", "/modules/*",
+            "modules\\*", "modules//group", "modules/*/",
+        ):
+            with self.subTest(selector=selector):
+                self.assertFalse(is_module_directory_selector(selector))
+
+
+class CatalogCacheTests(unittest.TestCase):
+    """Check that wildcard caches retain concrete paths without widening policy."""
+
+    def setUp(self):
+        self.storage = Mock()
+        self.agent = Agent(
+            replace(settings(), module_directories=("modules/*",)),
+            Mock(), self.storage, Mock(), Mock(), Mock(),
+        )
+
+    def test_wildcard_cache_reuses_resolved_paths_without_downloading_again(self):
+        cached = catalog()
+        self.storage.read_blob.return_value = cached.model_dump_json().encode()
+        with patch("agent.service.build_catalog") as builder:
+            self.assertEqual(self.agent._catalog(COMMIT), cached)
+        builder.assert_not_called()
+        self.storage.write_blob.assert_not_called()
+
+    def test_cache_rejects_unselected_nested_hidden_or_test_modules(self):
+        for extra in (
+            "unapproved/group", "modules/group/internal", "modules/tests", "modules/.hidden"
+        ):
+            with self.subTest(extra=extra):
+                cached = catalog()
+                cached.modules[extra] = cached.modules["modules/group"].model_copy(
+                    update={"path": extra}
+                )
+                self.storage.read_blob.return_value = cached.model_dump_json().encode()
+                with self.assertRaisesRegex(IntegrationError, "Persisted catalog does not match"):
+                    self.agent._catalog(COMMIT)
+
+    def test_exact_directory_cache_still_rejects_other_direct_children(self):
+        self.agent.settings = settings()
+        cached = catalog()
+        cached.modules["modules/other"] = cached.modules["modules/group"].model_copy(
+            update={"path": "modules/other"}
+        )
+        self.storage.read_blob.return_value = cached.model_dump_json().encode()
+        with self.assertRaisesRegex(IntegrationError, "Persisted catalog does not match"):
+            self.agent._catalog(COMMIT)
+
+
+class ModuleRevisionTests(unittest.TestCase):
+    """Keep branch resolution stable across retries without freezing new requests."""
+
+    def setUp(self):
+        self.message = QueueMessage(task_id=42, fingerprint="b" * 64)
+        self.claim = Claim(self.message, "owner", {})
+        self.storage = Mock()
+        self.storage.checkpoint.side_effect = lambda claim, values: claim.record.update(values)
+        self.github = Mock()
+        self.github.branch_commit.side_effect = [COMMIT, "c" * 40]
+        self.agent = Agent(
+            replace(settings(), module_commit=None), Mock(), self.storage,
+            self.github, Mock(), Mock(),
+        )
+
+    def test_branch_head_is_checkpointed_once_per_request_not_once_per_attempt(self):
+        self.assertEqual(self.agent._module_commit(self.claim), COMMIT)
+        self.assertEqual(self.agent._module_commit(self.claim), COMMIT)
+        self.github.branch_commit.assert_called_once_with("mathewsg/plat-terraform-modules", "main")
+        self.assertEqual(self.claim.record["ModuleFingerprint"], self.message.fingerprint)
+        self.assertEqual(self.claim.record["ModuleCommit"], COMMIT)
+        self.message.fingerprint = "d" * 64
+        self.assertEqual(self.agent._module_commit(self.claim), "c" * 40)
+        self.assertEqual(self.github.branch_commit.call_count, 2)
+
+    def test_explicit_pin_bypasses_branch_lookup(self):
+        self.agent.settings = replace(self.agent.settings, module_commit=COMMIT)
+        self.assertEqual(self.agent._module_commit(self.claim), COMMIT)
+        self.github.branch_commit.assert_not_called()
+        self.assertEqual(self.claim.record["ModuleCommit"], COMMIT)
+
+    def test_corrupt_saved_pin_does_not_silently_track_a_newer_commit(self):
+        self.claim.record.update({
+            "ModuleFingerprint": self.message.fingerprint,
+            "ModuleCommit": "main",
+        })
+        with self.assertRaisesRegex(IntegrationError, "Persisted request module commit is invalid"):
+            self.agent._module_commit(self.claim)
+        self.github.branch_commit.assert_not_called()
+
+    def test_pin_must_be_saved_successfully_before_processing_can_continue(self):
+        self.storage.checkpoint.side_effect = IntegrationError("Storage unavailable.", retryable=True)
+        with self.assertRaises(IntegrationError):
+            self.agent._module_commit(self.claim)
+        self.assertNotIn("ModuleCommit", self.claim.record)
+
+
+class SettingsRevisionTests(unittest.TestCase):
+    """Exercise Terraform-style environment configuration for both revision modes."""
+
+    def setUp(self):
+        config = settings()
+        self.environment = {
+            "AZURE_CLIENT_ID": config.client_id,
+            "ADO_ORGANIZATION_URL": config.ado_url,
+            "ADO_PROJECT": config.ado_project,
+            "ADO_TOKEN": config.ado_token,
+            "ADO_READY_TAG": config.ready_tag,
+            "ADO_WORK_ITEM_TYPE": config.work_item_type,
+            "ADO_REQUEST_FIELD": config.request_field,
+            "MODULE_BRANCH": "main",
+            "MODULE_DIRECTORIES_JSON": '["modules/*"]',
+            "ALLOWED_REPOSITORIES_JSON": '["example/workloads"]',
+            "DEPLOYMENT_PROFILES_JSON": json.dumps({"dev": PROFILE.model_dump()}),
+            "FOUNDRY_ENDPOINT": config.foundry_endpoint,
+            "FOUNDRY_MODEL_DEPLOYMENT": config.model_deployment,
+            "AGENT_BLOB_ENDPOINT": config.blob_endpoint,
+            "AGENT_QUEUE_ENDPOINT": config.queue_endpoint,
+            "AGENT_TABLE_ENDPOINT": config.table_endpoint,
+            "WORK_QUEUE_NAME": config.queue_name,
+            "STATE_TABLE_NAME": config.table_name,
+            "CATALOG_CONTAINER_NAME": config.catalog_container,
+            "GITHUB_TOKEN": config.github_token,
+        }
+
+    def test_branch_configuration_works_without_a_commit_and_keeps_wildcards(self):
+        with patch.dict("os.environ", self.environment, clear=True):
+            loaded = Settings.from_environment()
+        self.assertIsNone(loaded.module_commit)
+        self.assertEqual(loaded.module_branch, "main")
+        self.assertEqual(loaded.module_directories, ("modules/*",))
+        pinned_environment = {**self.environment, "MODULE_COMMIT": COMMIT}
+        with patch.dict("os.environ", pinned_environment, clear=True):
+            pinned = Settings.from_environment()
+        self.assertEqual(pinned.module_commit, COMMIT)
+        self.assertNotEqual(pinned.policy_revision, loaded.policy_revision)
+
+    def test_invalid_commit_is_not_interpreted_as_a_branch(self):
+        with patch.dict("os.environ", {**self.environment, "MODULE_COMMIT": "main"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "full 40-character commit SHA"):
+                Settings.from_environment()
+
+    def test_service_tokens_must_be_nonempty_resolved_and_service_specific(self):
+        cases = [
+            {name: value}
+            for name in ("GITHUB_TOKEN", "ADO_TOKEN")
+            for value in ("", "@Microsoft.KeyVault(SecretUri=unresolved)", "test-only-token\ntest-only-extra")
+        ] + [{"ADO_TOKEN": self.environment["GITHUB_TOKEN"]}]
+        for overrides in cases:
+            with self.subTest(fields=list(overrides)):
+                with patch.dict("os.environ", {**self.environment, **overrides}, clear=True):
+                    with self.assertRaises(ValueError) as raised:
+                        Settings.from_environment()
+                for token in overrides.values():
+                    if token:
+                        self.assertNotIn(token, str(raised.exception))
+
+    def test_token_rotation_does_not_change_policy_or_expose_credentials_in_repr(self):
+        configured = settings()
+        rotated = replace(
+            configured, github_token="test-only-rotated-github-token",
+            ado_token="test-only-rotated-devops-token",
+        )
+        self.assertEqual(configured.policy_revision, rotated.policy_revision)
+        self.assertNotIn(configured.github_token, repr(configured))
+        self.assertNotIn(configured.ado_token, repr(configured))
 
 
 class AgentWorkflowTests(unittest.TestCase):
@@ -348,6 +638,32 @@ class AgentWorkflowTests(unittest.TestCase):
             self.agent.process(self.message)
         self.boards.finish.assert_not_called()
         self.storage.complete.assert_not_called()
+
+    def test_branch_retry_reuses_both_the_pinned_commit_and_saved_composition(self):
+        self.settings = replace(self.settings, module_commit=None)
+        self.agent.settings = self.settings
+        self.message.fingerprint = self.item.fingerprint(
+            self.settings.request_field, self.settings.policy_revision
+        )
+        self.agent.catalog_github.branch_commit.side_effect = [COMMIT, "c" * 40]
+        self.storage.checkpoint.side_effect = lambda claim, values: claim.record.update(values)
+        self.storage.read_blob.side_effect = [None, plan().model_dump_json().encode()]
+        self.publisher.publish.side_effect = [
+            IntegrationError("GitHub unavailable.", retryable=True),
+            Publication("https://github.com/example/workloads/pull/1", "automation/test", "head", "digest"),
+        ]
+        with self.assertRaises(IntegrationError):
+            self.agent.process(self.message)
+        self.agent.process(self.message)
+        self.agent.catalog_github.branch_commit.assert_called_once()
+        self.planner.compose.assert_called_once()
+        self.assertEqual(self.claim.record["ModuleCommit"], COMMIT)
+        plan_blob_key = self.storage.write_blob.call_args.args[0]
+        self.assertTrue(plan_blob_key.endswith(f"/{self.message.fingerprint}/{COMMIT}.json"))
+        first, retry = self.publisher.publish.call_args_list
+        self.assertEqual(first.kwargs["content"], retry.kwargs["content"])
+        self.assertIn(f"?ref={COMMIT}", retry.kwargs["content"])
+        self.assertEqual(self.boards.finish.call_args.args[2], "PR created")
 
 
 class Entity(dict):

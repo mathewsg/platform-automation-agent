@@ -1,9 +1,10 @@
 """Index a reviewed repository snapshot into selectable module schemas.
 
-Only administrator-listed module directories become selectable. Their local or
-same-commit dependencies are checked recursively, including helper directories
-that are not themselves selectable. Terraform text is parsed as data; indexing
-never extracts archive files onto disk or executes Terraform/module scripts.
+Administrator-selected directories and immediate children matched by trailing /*
+selectors become selectable. Discovery uses only the pinned archive and excludes
+example/test/hidden folders. Dependencies are checked recursively, including
+non-selectable helpers. Indexing parses text without executing Terraform/scripts
+or extracting repository files onto disk.
 """
 
 import io
@@ -18,10 +19,12 @@ from hcl2.utils import SerializationOptions
 from lark.exceptions import LarkError
 from pydantic import Field
 
-from .config import MODULE_REPOSITORY
+from .config import MODULE_REPOSITORY, is_module_directory_selector
 from .errors import IntegrationError
 from .github import GitHub
 from .models import StrictModel
+
+DISCOVERY_EXCLUDED_DIRECTORIES = {"example", "examples", "test", "tests"}
 
 
 # Types and validation expressions are retained as metadata, not evaluated here.
@@ -52,6 +55,57 @@ def module_source(path: str, commit: str) -> str:
     """Construct a pinned source without accepting a model-supplied repository."""
     directory = "" if path == "." else f"//{path}"
     return f"git::https://github.com/{MODULE_REPOSITORY}.git{directory}?ref={commit}"
+
+
+def resolve_module_directories(selectors: tuple[str, ...], available: set[str]) -> tuple[str, ...]:
+    """Resolve configured selectors against directories with Terraform files.
+
+    Wildcards select immediate children only. Every selector must match, even
+    when another selector succeeds; otherwise a typo could silently omit modules.
+    Sorting/deduplication keeps catalogs repeatable when exact/glob entries overlap.
+    Cached catalogs use this helper too, to reject paths outside their selectors.
+    """
+    if not selectors:
+        raise IntegrationError("At least one approved module directory selector is required.")
+    resolved: set[str] = set()
+    for selector in selectors:
+        if not is_module_directory_selector(selector):
+            raise IntegrationError(
+                f"Unsupported module directory selector {selector}. Use an exact directory or a trailing /*."
+            )
+        if selector.endswith("/*"):
+            parent = selector[:-2]
+            matches = {
+                directory for directory in available
+                if str(PurePosixPath(directory).parent) == parent
+                and all(
+                    not part.startswith(".") and part.casefold() not in DISCOVERY_EXCLUDED_DIRECTORIES
+                    for part in PurePosixPath(directory).parts
+                )
+            }
+            if not matches:
+                raise IntegrationError(
+                    f"Approved module selector {selector} matched no reusable child directories with "
+                    "Terraform definitions at the pinned commit. Correct module_directories; "
+                    "this is a catalog configuration error."
+                )
+            if any(
+                not is_module_directory_selector(directory) or directory.endswith("/*")
+                for directory in matches
+            ):
+                raise IntegrationError(
+                    f"Module selector {selector} discovered an unsupported directory name. "
+                    "Use supported relative module paths."
+                )
+        else:
+            if selector not in available:
+                raise IntegrationError(
+                    f"Approved catalog directory {selector} has no Terraform definitions at the pinned commit. "
+                    "Correct module_directories; this is a catalog configuration error."
+                )
+            matches = {selector}
+        resolved.update(matches)
+    return tuple(sorted(resolved))
 
 
 def _blocks(document: dict[str, Any], kind: str) -> dict[str, Any]:
@@ -111,13 +165,18 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
     except (tarfile.TarError, UnicodeDecodeError, EOFError) as error:
         raise IntegrationError("GitHub module archive could not be decoded.") from error
 
+    available_directories = {
+        str(PurePosixPath(path).parent)
+        for path in files if path.endswith((".tf", ".tf.json"))
+    }
+    selected_directories = resolve_module_directories(directories, available_directories)
     documents: dict[str, list[dict[str, Any]]] = {}
 
     def definitions(directory: str) -> list[dict[str, Any]]:
         """Parse only this directory's own Terraform files and reuse the result.
 
-        Child folders are loaded only when explicitly selected or referenced by
-        a module source, so nearby examples/tests do not become modules by accident.
+        Child folders are loaded only when selected by the configured selectors
+        or referenced by a module source; discovery never recurses into examples.
         """
         if directory in documents:
             return documents[directory]
@@ -196,7 +255,7 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
 
     # Helper dependencies are checked above but only selected roots are advertised.
     modules: dict[str, Module] = {}
-    for directory in directories:
+    for directory in selected_directories:
         check_dependencies(directory)
         variables: dict[str, Variable] = {}
         outputs: list[str] = []

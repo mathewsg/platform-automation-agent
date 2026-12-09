@@ -4,6 +4,5 @@ azure-storage-blob==12.31.1
 azure-storage-queue==12.18.2
 azure-data-tables==12.7.0
 requests==2.34.2
-PyJWT[crypto]==2.15.1
 python-hcl2==8.2.0
 pydantic==2.14.4

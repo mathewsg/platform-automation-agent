@@ -28,21 +28,21 @@ def runtime() -> Agent:
     """Build and reuse one dependency graph per Python worker process.
 
     Terraform supplies environment settings and resolved Key Vault references.
-    Azure calls share the configured managed identity, while separate GitHub
-    clients enforce reader/publisher permissions. This cache holds clients only;
-    durable progress and duplicate prevention belong to Azure Storage.
+    Azure services share the managed identity; Boards uses a separate DevOps PAT.
+    GitHub clients share one PAT but keep separate read/write guards. This cache
+    holds clients only; durable progress and duplicate prevention live in Storage.
     """
     settings = Settings.from_environment()
     credential = ManagedIdentityCredential(client_id=settings.client_id)
     http = Http()
     return Agent(
         settings=settings,
-        boards=Boards(http, credential, settings),
+        boards=Boards(http, settings),
         storage=Storage(settings, credential),
-        catalog_github=GitHub(http, settings.catalog_app, write=False),
+        catalog_github=GitHub(http, settings.github_token, write=False),
         planner=Planner(http, credential, settings),
         publisher=Publisher(
-            GitHub(http, settings.publisher_app, write=True), settings.allowed_repositories
+            GitHub(http, settings.github_token, write=True), settings.allowed_repositories
         ),
     )
 

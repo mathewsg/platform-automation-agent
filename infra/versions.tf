@@ -4,15 +4,11 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.0"
+      version = "~> 4.81"
     }
     azapi = {
       source  = "Azure/azapi"
       version = "~> 2.5"
-    }
-    azuredevops = {
-      source  = "microsoft/azuredevops"
-      version = "~> 1.10"
     }
     archive = {
       source  = "hashicorp/archive"

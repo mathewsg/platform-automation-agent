@@ -4,6 +4,8 @@ This guide explains the implemented Python application: how a ready Azure DevOps
 
 The application uses **standard Azure Functions**, not Durable Functions or MCP. It never invokes Terraform, checks GitHub CI, applies infrastructure, merges PRs, or automatically closes Boards tasks. See the [deployment guide](../README.md) for the separate, Terraform-managed application deployment.
 
+For a fresh Function App, Terraform first bootstraps the site and explicitly enables SCM publishing, then a second apply uploads the Python ZIP with `function_bootstrap_only = false`. Existing-app SCM 401 recovery is documented separately in that guide. GitHub/DevOps PATs are runtime integration credentials, not SCM publishing credentials.
+
 ## 1. Reading map
 
 Start with the entry point, follow the coordinator, and then read the component responsible for the stage you need to understand.
@@ -12,18 +14,18 @@ Start with the entry point, follow the coordinator, and then read the component 
 | --- | --- | --- |
 | [function_app.py](../app/function_app.py) | Register triggers and construct the runtime dependency graph | `runtime`, `poll_boards`, `generate_terraform`, `report_failed_request` |
 | [agent/__init__.py](../app/agent/__init__.py) | Describe the application package boundary | Package documentation |
-| [config.py](../app/agent/config.py) | Read app settings, decode signing keys, and identify administrator policy | `Settings.from_environment`, `Settings.policy_revision` |
+| [config.py](../app/agent/config.py) | Read app settings, validate selectors/service-specific PATs, and identify administrator policy | `Settings.from_environment`, `Settings.policy_revision`, `is_module_directory_selector` |
 | [models.py](../app/agent/models.py) | Define request/model/queue contracts and extract JSON from task descriptions | `WorkRequest`, `GenerationPlan`, `WorkItem.fingerprint`, `parse_request` |
-| [service.py](../app/agent/service.py) | Coordinate stages and classify business/integration outcomes | `Agent.poll`, `Agent.process`, `Agent._process_owned`, `Agent.poison` |
-| [boards.py](../app/agent/boards.py) | Read tasks and post revision-aware, deduplicated outcomes | `Boards.ready_items`, `Boards.get`, `Boards.finish` |
+| [service.py](../app/agent/service.py) | Pin request module revisions, coordinate stages, and classify outcomes | `Agent.poll`, `Agent.process`, `Agent._module_commit`, `Agent._process_owned`, `Agent.poison` |
+| [boards.py](../app/agent/boards.py) | Authenticate with the DevOps PAT, read tasks, and post revision-aware outcomes | `Boards.ready_items`, `Boards.get`, `Boards.finish` |
 | [storage.py](../app/agent/storage.py) | Coordinate ownership, queue delivery, checkpoints, and immutable artifacts | `Storage.schedule`, `Storage.claim`, `Storage.checkpoint`, `Storage.complete` |
-| [catalog.py](../app/agent/catalog.py) | Parse approved module interfaces and check their dependency sources | `build_catalog`, `module_source` |
+| [catalog.py](../app/agent/catalog.py) | Resolve pinned module selectors, parse interfaces, and check dependency sources | `resolve_module_directories`, `build_catalog`, `module_source` |
 | [planner.py](../app/agent/planner.py) | Request a typed composition from Foundry, without giving it tools | `Planner.compose`, `INSTRUCTIONS` |
 | [render.py](../app/agent/render.py) | Enforce composition policy and construct native Terraform JSON | `render` |
-| [github.py](../app/agent/github.py) | Authenticate Apps and safely create/update task branches and PRs | `GitHub`, `Publisher.publish`, `Publication` |
+| [github.py](../app/agent/github.py) | Resolve module branch heads, authenticate Apps, and safely publish PRs | `GitHub.branch_commit`, `Publisher.publish`, `Publication` |
 | [http.py](../app/agent/http.py) | Bound HTTP requests, classify failures, and consume JSON responses | `Http.request`, `json_object` |
 | [errors.py](../app/agent/errors.py) | Separate rejected requests from retryable/permanent integration failures | `RejectedRequest`, `IntegrationError` |
-| [test_agent.py](../tests/test_agent.py) | Test contracts, catalog parsing, rendering, orchestration, and state ownership | Fixture builders and four test groups |
+| [test_agent.py](../tests/test_agent.py) | Test contracts, selector discovery/caching, catalog parsing, rendering, orchestration, and state ownership | Fixture builders and focused test groups |
 | [test_publishing.py](../tests/test_publishing.py) | Test publication recovery, human-edit protection, PR reuse, and stream errors | `MemoryGitHub`, publication/download tests |
 
 ## 2. End-to-end call flow
@@ -47,6 +49,7 @@ Functions host
   |           -> Agent._process_owned()
   |                -> re-read task and parse WorkRequest
   |                -> enforce repository/profile selection
+  |                -> resolve/reuse module SHA and checkpoint it
   |                -> load/build approved Catalog
   |                -> check explicitly required modules
   |                -> load cached plan or Planner.compose()
@@ -74,12 +77,12 @@ After publication:
 Python does **not** open the tfvars file.
 
 1. [Terraform configuration](../infra/function.tf) converts deployment variables into Function App settings and versioned Key Vault references.
-2. The Azure platform resolves the GitHub key references using the Function App's configured managed identity.
+2. The Azure platform resolves the separate GitHub and Azure DevOps PAT references using the Function App's configured managed identity.
 3. A trigger calls `runtime`. Its `lru_cache` constructs one `Agent` and its clients per Python worker process.
-4. `Settings.from_environment` reads those settings, checks the approved commit/directories/repositories/profiles, and base64-decodes the PEM values.
-5. `runtime` creates the managed-identity credential, shared HTTP gateway, Boards/storage/model clients, read-only catalog GitHub client, and separate publisher client.
+4. `Settings.from_environment` reads those settings, checks the configured branch/optional commit/selectors/repositories/profiles, and loads the two service-specific opaque PAT values. Both fields are excluded from the dataclass representation.
+5. `runtime` creates the managed-identity credential for Azure storage/model access, the shared HTTP gateway, the PAT-backed Boards client, and reader/publisher GitHub clients sharing only the GitHub PAT.
 
-An unresolved Key Vault reference is an explicit configuration error, not a string passed onward as a private key. Tokens and signing keys are not included in the model request.
+An unresolved Key Vault reference is an explicit configuration error, not a string sent to an API as a credential. Empty/multiline values or identical GitHub/DevOps values are rejected without echoing their contents. Tokens are not included in the model request or policy fingerprint.
 
 The runtime cache is only a client/configuration optimization. Workers can restart; ownership and recovery evidence live in Table/Blob Storage rather than Python globals.
 
@@ -87,12 +90,16 @@ The runtime cache is only a client/configuration optimization. Workers can resta
 
 `Boards.ready_items` uses WIQL to find up to 50 project/type/tag candidates, ordered by change time, then batch-loads the fields needed for generation. The WIQL `CONTAINS` operator is broader than an exact tag match, so `Agent.poll` additionally calls `WorkItem.has_tag`.
 
+All Boards calls use the dedicated `ADO_TOKEN` through HTTP Basic credentials formed from `:<PAT>` and base64-encoded for the HTTPS header. This is not a GitHub Bearer token or Azure Resource Manager credential. Authorization depends on an organization-scoped Work Items read/write PAT and the owner's actual project/area permissions; Terraform does not create an Azure DevOps identity/group or expand those permissions.
+
 Two hashes identify the work:
 
-- **Policy revision:** includes policy version, organization/project, request field, approved module commit/directories, destination allowlist, and deployment profiles. Credential rotation is excluded.
+- **Policy revision:** includes policy version, organization/project, request field, configured module branch or explicit commit, directory selectors, destination allowlist, and deployment profiles. Credential rotation is excluded.
 - **Request fingerprint:** hashes the task ID, raw configured request-field text, and policy revision.
 
 Task revision numbers, comments, and tags are not fingerprint inputs. Therefore the agent's own comment/tag updates do not manufacture a new request. Because raw request text is used, editing its formatting can still change its fingerprint.
+
+The latest branch SHA is checkpointed separately, not continuously added to the fingerprint. This keeps retries attached to the original snapshot when `main` changes. New task IDs or edited request text select the current head; requeueing identical text keeps its existing module pin.
 
 The queue message contains only:
 
@@ -128,6 +135,7 @@ Useful record fields:
 | Fields | Purpose |
 | --- | --- |
 | `Status`, `EnqueuedAt`, `CompletedAt`, `LastError` | Scheduling, reconciliation, and operational outcome |
+| `ModuleFingerprint`, `ModuleCommit` | Bind the resolved full module SHA to its request snapshot before indexing |
 | `Repository`, `Directory`, `Branch` | Identify the publication location across retries/changed requests |
 | `Head` | Last checkpointed branch head |
 | `PendingCommit` | Commit intended for a reference update whose result might be unknown |
@@ -152,8 +160,9 @@ The coordinator then checks:
 
 1. The target repository is on the administrator allowlist.
 2. The requested deployment profile exists.
-3. The catalog matches the approved module snapshot.
-4. Every explicitly named `required_module_paths` entry exists in that catalog.
+3. Resolve the configured branch to its latest full SHA, or use the optional explicit commit override, and persist the request's pin.
+4. The catalog matches that pinned snapshot and the configured directory selectors.
+5. Every explicitly named `required_module_paths` entry exists in that catalog.
 
 An explicit missing path stops processing **before a model call or branch creation**. A repository access/configuration failure instead becomes `Failed`; it must not be reported as proof that a module is missing.
 
@@ -162,22 +171,28 @@ An explicit missing path stops processing **before a model call or branch creati
 `Agent._catalog` uses this immutable artifact-key shape:
 
 ```text
-v1/catalog/<approved-commit>/<hash-of-approved-directories>.json
+v1/catalog/<resolved-commit>/<hash-of-configured-selectors>.json
 ```
 
-A cached catalog must deserialize and match both commit and directory set. Corrupt/mismatched artifacts fail rather than silently switching revisions.
+Before catalog loading, `Agent._module_commit` reuses a saved SHA only when `ModuleFingerprint` matches the current request. Otherwise it uses the optional `module_commit` override or calls `GitHub.branch_commit` for `module_branch` (default `main`) and checkpoints the resulting SHA. An invalid saved pin or inaccessible branch fails explicitly rather than falling back to another revision. Branch tracking automatically trusts newly merged changes; protect the source branch accordingly.
+
+A cached catalog must deserialize, match the request's resolved commit, and contain only concrete module paths permitted by the configured selectors. Every exact path must be present, and every wildcard must match. Corrupt/mismatched artifacts fail rather than silently switching revisions.
 
 On a cache miss, `build_catalog`:
 
-1. Downloads the approved commit through the read-only GitHub App.
+1. Downloads the request's resolved commit using the shared GitHub PAT through the read-only client.
 2. Checks compressed/uncompressed size, repository paths, links, and indexed-file sizes.
 3. Reads relevant archive members into memory without extracting files onto disk.
-4. Parses each selected directory's own `.tf` or `.tf.json` files.
+4. Finds directories with their own `.tf`/`.tf.json` files and resolves configured exact paths or terminal `/*` selectors against those paths, then parses each selected directory.
 5. Extracts variable names/types/defaults/validation metadata, output names, and parsed Terraform configuration metadata.
 6. Recursively checks local and same-repository/same-commit nested module sources; rejects source escapes, external/floating sources, and cycles.
 7. Adds bounded README context and returns the selectable module catalog.
 
-Only directories named in `module_directories` are advertised as selectable modules. Helper dependencies are checked but do not automatically become selectable. Examples/tests are not automatically discovered as reusable modules.
+`module_directories = ["modules/*"]` selects only immediate child directories containing Terraform definitions at that pinned commit. Wildcards are not recursive: `modules/group/internal` is not selected by `modules/*`. Automatic discovery excludes hidden path components and components named `example`, `examples`, `test`, or `tests`, case-insensitively. These exclusions concern wildcard discovery; exact administrator-selected directories retain their existing behavior.
+
+`resolve_module_directories` validates each selector, expands matches, deduplicates overlaps, and sorts the final concrete paths for repeatable catalogs. Each wildcard must match even if another selector succeeds; otherwise an incorrect pattern could silently omit modules. Embedded/recursive glob syntax is rejected.
+
+Only exact-selected or discovered directories are advertised as selectable modules. Helper dependencies are checked but do not automatically become selectable. Catalog caches store concrete paths; the same resolver verifies their selector scope without downloading the repository on each use. Wildcards/branch names never appear in generated module sources. Later `main` revisions affect new requests, not retries of a previously pinned snapshot.
 
 A variable is required when its declaration has **no `default` key**; a declared null default is different from no default. Output names are recorded, not evaluated. Validation expressions/types are discovery metadata, not a substitute for Terraform semantic validation.
 
@@ -188,10 +203,10 @@ The shared `module_source` constructor produces the approved Git source and full
 The composition artifact key is:
 
 ```text
-v1/requests/<table-partition>/<task-id>/<request-fingerprint>.json
+v2/requests/<table-partition>/<task-id>/<request-fingerprint>/<module-commit>.json
 ```
 
-A successful cached composition avoids another model call and makes retry output repeatable. Otherwise `Planner.compose` sends the request, selected profile, and catalog to the Azure OpenAI v1 Responses endpoint:
+A successful composition is keyed by both request and resolved module SHA; reusing it avoids another model call and makes retry output repeatable. Otherwise `Planner.compose` sends the request, selected profile, and catalog to the Azure OpenAI v1 Responses endpoint:
 
 - Managed identity authenticates inference.
 - `GenerationPlan` supplies the strict output JSON schema.
@@ -232,7 +247,11 @@ These checks are construction/request guardrails. They do not execute variable v
 
 Before calling Publisher, the coordinator re-reads the request/tag again to avoid publishing a snapshot it already knows has changed.
 
-`GitHub` signs an App JWT to obtain a short-lived installation token scoped to the requested repository and client role. Tokens are cached in memory with an expiry margin. The catalog client rejects repository mutations; publisher access is separately constrained by its App installation and the application's allowlist.
+`GitHub` sends its configured PAT directly in the HTTPS `Authorization: Bearer` header. The reader and publisher share one value supplied through a Key Vault reference; there is no App JWT signing, installation-token exchange, or automatic credential renewal. GitHub enforces the PAT's selected repositories/permissions. The catalog client rejects mutations, and Publisher independently enforces the destination allowlist.
+
+Terraform reads the local token file named in tfvars and writes it through a Key Vault write-only secret argument. The runtime credential arrives as `GITHUB_TOKEN`, not App IDs or PEMs. Rotating it requires replacing its file, incrementing `token_version`, and applying Terraform so the versioned secret reference changes. Expired/revoked tokens fail explicitly without another-credential fallback; the operator must renew the token.
+
+The shared credential necessarily has Contents/Pull requests write permissions across its selected repositories, including the module repository. The reader guard is an application restriction, not a narrower GitHub identity; token/branch protection is therefore important.
 
 `Publisher.publish` follows this sequence:
 
@@ -296,27 +315,28 @@ Reconciliation uses the last enqueue timestamp:
 - `Retrying`/interrupted `Processing` records use a thirty-minute reconciliation threshold, after any active ownership window has ended.
 - A normal queue redelivery can claim released work sooner; these thresholds control the **poller's extra sends**, not every retry.
 
-After a reported terminal outcome, the ready tag is removed. Correct the issue and re-add the tag to request another attempt.
+After a reported terminal outcome, the ready tag is removed. Correct the issue and re-add the tag to retry the existing snapshot. If the fix depends on newly merged module code, edit the task request or create a new task so a new fingerprint resolves the latest branch commit.
 
 ## 12. Tests, debugging, and maintenance
 
 The test files use fictional module paths and fake services, not evidence about the private repository's real inventory.
 
-- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise missing modules, complete capability accounting, profile enforcement, literal/reference handling, source restrictions, duplicate delivery, interrupted ownership, and lost enqueue recovery.
-- [Publisher/download tests](../tests/test_publishing.py) simulate a remote ref update followed by a lost response, verify PR reuse and human-edit protection, and check credential-safe download errors.
+- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise PAT-authenticated Boards reads/reporting, service-token separation, wildcard discovery/cache scope, branch pin recovery, capability accounting, profile enforcement, literal/reference handling, source restrictions, duplicate delivery, interrupted ownership, and lost enqueue recovery.
+- [Publisher/download tests](../tests/test_publishing.py) simulate a remote ref update followed by a lost response, verify shared direct PAT headers and reader mutation guards, protect human edits, check branch-head response shapes, and check credential-safe download errors.
 - See [development checks](../README.md#development-checks) for the normal test/type-check commands.
+- [Terraform publishing tests](../infra/tests/publishing.tftest.hcl) use mocked providers and fake credentials to check bootstrap-without-code, revisioned publication, and legacy-filename recovery without Azure changes.
 
 For diagnosis, follow the stage rather than treating every error as an AI issue:
 
 | Symptom | Start here |
 | --- | --- |
 | Worker cannot initialize | `Settings.from_environment`; app settings and Key Vault reference resolution |
-| No tasks are scheduled | `Boards.ready_items`, exact ready-tag matching, work-item type, and identity permissions |
+| No tasks are scheduled | `Boards.ready_items`, exact ready-tag matching, work-item type, DevOps PAT expiry/scopes, and the owner's project permissions |
 | Catalog approval fails | Approved SHA/directories, snapshot parsing, and nested source restrictions |
 | Needs information / Blocked | Request fields, declared inputs/outputs, coverage, and deployment profile |
 | Publisher refuses an update | Expected head/content proofs, human changes, dedicated directory, and existing PR disposition |
 | Repeated transient failures | `LastError`, task ID/fingerprint logs, queue delivery count, and owner/timestamp state |
 
-Keep configuration/signing material and raw generated content out of logs. Pydantic schema-model explanations intentionally use comments rather than new class docstrings: class docstrings can alter the JSON schema supplied to Foundry.
+Keep configuration/token values and raw generated content out of logs. Pydantic schema-model explanations intentionally use comments rather than new class docstrings: class docstrings can alter the JSON schema supplied to Foundry.
 
-Python comments/docstrings are included in Terraform's source-package hash. Documentation-only Python changes therefore produce a new deployment ZIP on the next apply, even when executable behavior is unchanged. This guide itself is outside the application package.
+Python comments/docstrings are included in Terraform's source-package hash. They therefore produce a new ZIP on the next publishing apply, even when executable behavior is unchanged. `deployment_revision` can explicitly retry unchanged source; the existing-site legacy recovery retains the previous filename with revision zero. This guide itself is outside the application package.

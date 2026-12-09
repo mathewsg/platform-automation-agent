@@ -23,5 +23,11 @@ output "application_insights_name" {
 }
 
 output "deployed_package_hash" {
-  value = local.package_hash
+  description = "Requested source hash when publishing is enabled; null during bootstrap. This is not a runtime health check."
+  value       = var.function_bootstrap_only ? null : local.package_hash
+}
+
+output "application_deployment_enabled" {
+  description = "False means infrastructure-only bootstrap; no application ZIP was requested in that phase."
+  value       = !var.function_bootstrap_only
 }

@@ -6,6 +6,12 @@ environment     = "dev"
 
 # Premium incurs a baseline charge. Verify regional model availability and quota.
 function_plan_sku = "EP1"
+
+# First apply: infrastructure + explicit SCM auth policy, without code upload.
+# Then change to false and apply again. Keep false for subsequent updates.
+function_bootstrap_only = true
+deployment_revision    = 1
+
 model = {
   name     = "gpt-4.1-mini"
   version  = "2025-04-14"
@@ -16,9 +22,18 @@ model = {
 azure_devops_organization_url = "https://dev.azure.com/REPLACE_ORGANIZATION"
 azure_devops_project          = "REPLACE_PROJECT"
 
-# Replace both with real, reviewed values. No module paths have been verified.
-module_commit      = "0000000000000000000000000000000000000000"
-module_directories = ["REPLACE_WITH_VERIFIED_MODULE_DIRECTORY"]
+# Organization-scoped Azure DevOps PAT: Work Items read-write and project access.
+# This must be a different credential from the GitHub PAT.
+azure_devops_token = {
+  token_file    = "C:\\secure\\azure-devops.token"
+  token_version = 1
+}
+
+# New requests resolve main to a SHA; retries/generated sources keep that SHA.
+# modules/* discovers immediate module folders; exact directories also work.
+module_branch      = "main"
+module_directories = ["modules/*"]
+# Optional: module_commit = "<approved-full-40-character-SHA>" overrides branch tracking.
 
 allowed_target_repositories = ["REPLACE_OWNER/REPLACE_WORKLOAD_REPOSITORY"]
 
@@ -30,20 +45,12 @@ deployment_profiles = {
   }
 }
 
-# Register/install the two GitHub Apps before apply. Never commit their PEMs.
-# Terraform sends PEM contents to Key Vault using write-only secret attributes.
-github_catalog_app = {
-  app_id           = 1
-  installation_id  = 1
-  private_key_file = "C:\\secure\\module-reader.private-key.pem"
-  key_version      = 1
-}
-
-github_publisher_app = {
-  app_id           = 1
-  installation_id  = 1
-  private_key_file = "C:\\secure\\publisher.private-key.pem"
-  key_version      = 1
+# Save one fine-grained PAT outside the repository before apply.
+# Select the module and target repos; grant Contents and Pull requests read-write.
+# Terraform loads file contents into a write-only Key Vault secret attribute.
+github_token = {
+  token_file    = "C:\\secure\\github.token"
+  token_version = 1
 }
 
 tags = {

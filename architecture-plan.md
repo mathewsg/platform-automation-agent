@@ -23,7 +23,7 @@ The AI proposes a structured module composition. Deterministic application code 
 ```text
  Azure DevOps Boards
    | Tasks tagged Terraform-Ready
-   | Timer polling; managed identity
+   | Timer polling; separate Azure DevOps PAT
    v
  Timer-triggered Azure Function
    |
@@ -36,8 +36,8 @@ The AI proposes a structured module composition. Deterministic application code 
    +-- Module resolver/catalog ------------------------+
    |                                                  |
    |                                    Private module repository
-   |                                    Read-only GitHub App
-   |                                    Approved, immutable commit
+   |                                    Shared PAT; reader client blocks writes
+   |                                    Resolve main once; pin SHA per request
    |
    +-- Microsoft Foundry model
    |     Requirements -> structured module composition
@@ -51,7 +51,7 @@ The AI proposes a structured module composition. Deterministic application code 
    |                       |
    |                       v
    |              Restricted publishing component
-   |              GitHub App: approved target repositories
+   |              Shared PAT: approved target repositories
    |                       |
    |              Branch -> draft PR
    |
@@ -70,7 +70,7 @@ The AI proposes a structured module composition. Deterministic application code 
 - Standard Functions and Storage Queue handle bounded processing stages. Table Storage records progress and per-task ownership; application code handles recovery and idempotency, including reconciliation of interrupted publication.
 - Queue retries are bounded, with poison-queue handling and actionable failure reporting to Boards. Duplicate delivery must not create duplicate branches or PRs.
 - Timer polling is the proposed first release: it avoids a public inbound webhook and keeps setup smaller. Service hooks can be added later if near-real-time triggering is required.
-- A module catalog is derived from actual Terraform definitions at a reviewed commit, not from model knowledge or similarity search alone.
+- A module catalog is derived from actual Terraform definitions at the request's pinned commit, not from model knowledge or similarity search alone. By default, new requests resolve the latest `main` head; an explicit commit override remains available.
 - The app finishes after publishing the PR and its Boards link. It does not wait for CI, decide validation outcomes, or execute Terraform; destination repository workflows own that lifecycle.
 - No UI, vector database, multi-agent framework, API Management, or Service Bus is required for the initial scope.
 
@@ -103,8 +103,8 @@ An unreadable repository produces an access/configuration error, not a "module u
 
 ## 4. Module-only enforcement
 
-1. A platform owner selects an approved module repository commit. Refreshes are explicit and reviewed; tasks cannot choose an arbitrary revision.
-2. Build the catalog from administrator-selected module directories, variables, types, defaults, validation rules, outputs, provider requirements, and dependencies at that commit. Parse the actual definitions; examples/tests are not automatically treated as reusable modules.
+1. A platform owner configures the module repository branch (default `main`) or an optional explicit commit override. For every new request fingerprint, resolve and checkpoint the full SHA before indexing/model calls. Retries retain that pin. Branch tracking automatically trusts merged commits, so protect/review `main`; tasks cannot select arbitrary revisions.
+2. Build the catalog from administrator-selected directories or trailing `/*` selectors, variables, types, defaults, validation rules, outputs, provider requirements, and dependencies at that resolved commit. Wildcards discover immediate child modules with Terraform definitions, exclude hidden/example/test folders, and fail if unmatched. Exact selectors remain supported. Catalog entries and generated sources use concrete paths and the request's immutable SHA, never floating branch/wildcard sources.
 3. Give the model relevant schemas and request a structured composition: module identifiers, typed inputs, and output references checked against the catalog. Do not accept arbitrary raw HCL from the model.
 4. Verify that every requested capability and dependency can be implemented with available modules. Ambiguous matches require clarification.
 5. Construct module sources in application code. Every source must resolve to an approved directory in the approved repository at the approved full commit SHA.
@@ -145,31 +145,32 @@ Use separate Terraform roots and state for the platform and generated workloads.
 | Foundry account/project and model deployment | Azure-hosted model inference; region/model/quota verified before deployment |
 | Function App and Elastic Premium hosting | Confirmed EP1 default, configurable via tfvars; standard timer/queue Functions with public service endpoints and identity-based access |
 | Azure Storage | Separate host/content account and identity-only data account with queues, poison queues, Table records, and Blob snapshots |
-| Key Vault | GitHub App private keys and other integration secrets |
+| Key Vault | Shared GitHub PAT and a separate organization-scoped Azure DevOps PAT |
 | Managed identities and RBAC | Functions access to Azure services and separate runtime/deployment privileges |
 | Application Insights and Log Analytics | Correlated runs, audit events, failures, latency, and cost signals |
-| Networking | Confirmed public-endpoint baseline; no application HTTP triggers, HTTPS-only deployment, and managed-identity/scoped-App access |
+| Networking | Confirmed public-endpoint baseline; no application HTTP triggers, HTTPS-only deployment, and managed-identity/scoped-PAT access |
 | Terraform state | Local backend for the self-contained deployment; secure state and configure an approved external backend before production |
 
 Prefer AzureRM; use AzAPI only where required by the selected Foundry capabilities. Pin reviewed provider versions and commit lockfiles.
 
-Deploy using `terraform init` and `terraform apply -var-file=terraform.tfvars`. No local deployment script, provisioner, or separate application publishing command is required. Backend configuration is an initialization concern, not an ordinary tfvars input. Never commit state.
+Deploy using Terraform only. New sites first apply with `function_bootstrap_only = true` to create the app and explicitly enable SCM publishing through ARM, then apply with it false to upload code. Keep it false thereafter; increment `deployment_revision` to retry unchanged source. Quote complete variables-file arguments in PowerShell. No local deployment script, provisioner, or non-Terraform publishing command is required. Backend configuration is an initialization concern, not an ordinary tfvars input. Never commit state.
 
-Supply local GitHub App PEM file paths in tfvars. Terraform 1.11+ and AzureRM write-only Key Vault secret arguments load these keys without ordinary secret-value state fields. Rotation uses explicit key-version counters. The Functions host/content storage key still enters state, so state remains sensitive.
+Supply separate local GitHub and Azure DevOps PAT file paths in tfvars. Terraform 1.11+ and AzureRM write-only Key Vault arguments load their values without ordinary secret-value state fields. Each token rotates through its own `token_version` and the same Terraform apply. PAT expiry/renewal is operator-managed; no App IDs, installation IDs, or PEMs are required. The Functions host/content storage key still enters state, so state remains sensitive.
 
-Terraform's archive provider packages source and requirements; the Linux Function App's ZIP deployment invokes Azure remote build to install Python dependencies. A content-derived package filename makes subsequent applies redeploy changed code. Standard Linux Elastic Premium hosting is used because Flex Consumption rejects the legacy Python remote-build app settings. SCM basic publishing authentication is required for Terraform ZipDeploy; FTP is disabled. The host/content account uses a storage key for the Azure Files deployment path; agent data storage uses managed identity.
+Terraform's archive provider packages source and requirements; the Linux Function App's ZIP deployment invokes Azure remote build to install Python dependencies after bootstrap. The package filename contains a source hash and deployment revision. The explicit `azapi_update_resource.scm_publishing_auth` addresses AzureRM 4.81's create-path assumption that SCM Basic auth is enabled by default. Standard Linux Elastic Premium hosting is retained; SCM Basic publishing is explicitly permitted for this design and FTP remains disabled. The host/content account uses a storage key for the Azure Files deployment path; agent data storage uses managed identity.
 
-Runtime identities have no infrastructure-deployment permissions. User-run platform Terraform uses a separate identity with Azure resource/role permissions and Azure DevOps organization/project administration permissions.
+Runtime identities have no infrastructure-deployment permissions. User-run platform Terraform needs Azure resource/role permissions. Azure DevOps organization administration is not required by Terraform in PAT mode; the DevOps PAT owner must already have the necessary project/area access.
 
 ### External integration setup
 
-- Terraform onboards the managed identity through the Azure DevOps provider and grants only the needed project/work-item permissions through a dedicated group. The deployer must have organization permission to add application identities and manage those permissions. Azure RBAC alone does not grant Boards access.
-- Use a read-only GitHub App for the private module repository and a separate publishing App installed only on approved target repositories.
+- Create an organization-scoped Azure DevOps PAT with Work Items read/write, owned by a user who can read/edit the configured project's tasks/comments. Terraform stores it in Key Vault; the Boards client uses HTTP Basic authentication. No Azure DevOps identity/group provisioning or provider is needed. Managed identity remains in use for Azure services.
+- Create one fine-grained PAT selecting the module repository and approved target repositories with Contents/Pull requests read-write. Both clients use it; the reader client's mutation guard remains enabled.
+- The shared PAT also has write permissions on the module repository because token permissions apply across its selected repositories. This is a deliberate single-token trade-off, not a server-enforced read-only reader identity. Protect the source branch and token.
 - Grant the publisher only required repository Contents and Pull requests access; no workflow administration or branch-protection bypass.
 - Target repository owners configure required checks, reviewers, and CI environments in advance; these workflows are not generated or managed by the app.
 - Use workload identity federation/OIDC for approved Azure pipeline access rather than stored Azure client secrets. Generated-code validation credentials belong to GitHub workflows, not the agent runtime.
 
-GitHub App registration/installation and approval of the deployment identity's organization permissions remain administrator prerequisites. The app uses a JSON request in the description by default, so no Boards process customization is required.
+Service-specific token creation/authorization (including any organization policy approval) remains a prerequisite. Both PATs are user-bound and must be rotated before expiry; neither Terraform nor the runtime creates or renews them. The GitHub token cannot authenticate to Azure DevOps. The app uses a JSON request in the description by default, so no Boards process customization is required.
 
 ## 7. Implementation phases
 
@@ -203,7 +204,7 @@ Implementation approval does not by itself authorize Azure provisioning or paid 
 
 The user requested implementation with Python, standard timer/queue Azure Functions, Table Storage state, Foundry inference, module-only generation, and PR publication. EP1 hosting and public identity-secured endpoints were selected. All generated-code validation/review remains in GitHub. No MCP, Durable Functions, app-side generated-code validation, or local deployment script is included.
 
-Application and platform Terraform source are generated locally. Terraform handles Azure resources, Azure DevOps runtime-identity permissions, key loading, and application packaging/deployment through tfvars-driven apply. No live Azure provisioning, external configuration changes, model inference, branches, or PRs have been performed during implementation. Real integration inputs and a live pilot remain necessary.
+Application and platform Terraform source are generated locally. Terraform handles Azure resources, separate integration-token loading, and application packaging/deployment through tfvars-driven apply. Azure DevOps uses a PAT rather than managed-identity onboarding. No live Azure provisioning, external configuration changes, model inference, branches, or PRs have been performed during implementation. Real integration inputs and a live pilot remain necessary.
 
 ## References
 
@@ -211,5 +212,5 @@ Application and platform Terraform source are generated locally. Terraform handl
 - [Manage Foundry resources with Terraform](https://learn.microsoft.com/en-us/azure/foundry/how-to/create-resource-terraform)
 - [Azure Functions Storage Queue trigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue-trigger)
 - [Azure Table Storage overview](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-overview)
-- [Azure DevOps service principals and managed identities](https://learn.microsoft.com/en-us/azure/devops/integrate/get-started/authentication/service-principal-managed-identity?view=azure-devops)
-- [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+- [Azure DevOps organization-scoped personal access tokens](https://learn.microsoft.com/en-us/azure/devops/organizations/accounts/use-personal-access-tokens-to-authenticate?view=azure-devops)
+- [GitHub fine-grained personal access tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)

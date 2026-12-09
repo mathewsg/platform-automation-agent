@@ -2,17 +2,15 @@
 
 Python does not read tfvars directly: Terraform turns them into app settings
 and Key Vault references. This module checks that configuration is usable,
-decodes the two signing keys, and fingerprints the administrator-controlled
+loads separate Azure DevOps and GitHub PATs, and fingerprints administrator
 policy used to authorize generation and destination repositories.
 """
 
-import base64
-import binascii
 import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping
 
 from pydantic import TypeAdapter, ValidationError
@@ -22,17 +20,16 @@ from .models import DeploymentProfile
 MODULE_REPOSITORY = "mathewsg/plat-terraform-modules"
 
 
-@dataclass(frozen=True)
-class GitHubApp:
-    """Keep one App's signing material separate from its installation identity.
+def is_module_directory_selector(value: str) -> bool:
+    """Accept an exact repository directory or one terminal child wildcard.
 
-    The reader and publisher receive different instances. This object contains
-    a private key and must not be logged or included in model input.
+    Only a trailing /* is supported, not recursive globs, absolute paths, or
+    traversal. The same grammar is enforced by Terraform's input validation.
     """
-
-    app_id: int
-    installation_id: int
-    private_key: str
+    return value == "." or (
+        re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*(?:/\*)?", value) is not None
+        and ".." not in value
+    )
 
 
 @dataclass(frozen=True)
@@ -46,15 +43,15 @@ class Settings:
     client_id: str
     ado_url: str
     ado_project: str
+    ado_token: str = field(repr=False)
     ready_tag: str
     work_item_type: str
     request_field: str
-    module_commit: str
+    module_commit: str | None
     module_directories: tuple[str, ...]
     allowed_repositories: frozenset[str]
     profiles: Mapping[str, DeploymentProfile]
-    catalog_app: GitHubApp
-    publisher_app: GitHubApp
+    github_token: str = field(repr=False)
     foundry_endpoint: str
     model_deployment: str
     blob_endpoint: str
@@ -63,21 +60,23 @@ class Settings:
     queue_name: str
     table_name: str
     catalog_container: str
+    module_branch: str = "main"
 
     @property
     def policy_revision(self) -> str:
         """Hash generation policy without including credentials.
 
         Including organization/project prevents cross-project request identity
-        collisions. Catalog, allowlist, and profile changes invalidate request
-        fingerprints, while secret rotation alone does not redefine a request.
+        collisions. Catalog selection, allowlist, and profile changes invalidate
+        request fingerprints; token rotation alone does not redefine a request.
         """
         value = {
-            "version": 1,
+            "version": 2,
             "organization": self.ado_url.casefold(),
             "project": self.ado_project.casefold(),
             "request_field": self.request_field,
             "commit": self.module_commit,
+            "branch": self.module_branch if self.module_commit is None else None,
             "directories": self.module_directories,
             "allowed_repositories": sorted(self.allowed_repositories),
             "profiles": {key: value.model_dump() for key, value in self.profiles.items()},
@@ -89,7 +88,7 @@ class Settings:
         """Load required settings and reject unsafe or incomplete configuration.
 
         Fail before workflow processing if a Key Vault reference is unresolved,
-        a module revision is mutable, directories escape the repository, or
+        a configured commit is malformed, directories escape the repository, or
         publication could target the module repository. No dotenv file or
         alternate credential fallback is consulted.
         """
@@ -100,35 +99,24 @@ class Settings:
                 raise ValueError(f"{name} is missing or its Key Vault reference is unresolved.")
             return value
 
-        def github_app(prefix: str) -> GitHubApp:
-            """Decode the PEM that Terraform base64-encodes before vault storage.
+        def access_token(name: str) -> str:
+            """Load one opaque service token without echoing credentials in errors."""
+            token = required(name)
+            if any(character.isspace() for character in token):
+                raise ValueError(f"{name} must contain a single token without whitespace.")
+            return token
 
-            Base64 preserves PEM line breaks across Key Vault/app settings.
-            Reader and publisher prefixes select independent credentials.
-            """
-            try:
-                key = base64.b64decode(required(f"{prefix}_PRIVATE_KEY_BASE64"), validate=True).decode()
-            except (binascii.Error, UnicodeDecodeError) as error:
-                raise ValueError(f"{prefix} private key is not valid base64 UTF-8.") from error
-            return GitHubApp(
-                app_id=int(required(f"{prefix}_APP_ID")),
-                installation_id=int(required(f"{prefix}_INSTALLATION_ID")),
-                private_key=key,
-            )
-
-        commit = required("MODULE_COMMIT").lower()
-        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        commit = os.environ.get("MODULE_COMMIT", "").strip().lower() or None
+        if commit is not None and not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError("MODULE_COMMIT must be an approved full 40-character commit SHA.")
+        branch = os.environ.get("MODULE_BRANCH", "main").strip()
+        if not branch:
+            raise ValueError("MODULE_BRANCH must name a branch when no explicit commit is configured.")
         directories = TypeAdapter(list[str]).validate_json(required("MODULE_DIRECTORIES_JSON"))
-        if not directories or any(
-            path != "." and (
-                path.startswith("/")
-                or "\\" in path
-                or any(part in ("", ".", "..") for part in path.split("/"))
+        if not directories or any(not is_module_directory_selector(path) for path in directories):
+            raise ValueError(
+                "MODULE_DIRECTORIES_JSON must list approved relative directories or trailing /* selectors."
             )
-            for path in directories
-        ):
-            raise ValueError("MODULE_DIRECTORIES_JSON must list approved relative module directories.")
         repositories = TypeAdapter(list[str]).validate_json(required("ALLOWED_REPOSITORIES_JSON"))
         if not repositories or any(
             not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
@@ -147,10 +135,15 @@ class Settings:
         endpoint = required("FOUNDRY_ENDPOINT").rstrip("/")
         if not re.fullmatch(r"https://[a-zA-Z0-9-]+\.openai\.azure\.com/openai/v1", endpoint):
             raise ValueError("FOUNDRY_ENDPOINT must be an Azure OpenAI v1 HTTPS endpoint.")
+        token = access_token("GITHUB_TOKEN")
+        ado_token = access_token("ADO_TOKEN")
+        if token == ado_token:
+            raise ValueError("GitHub and Azure DevOps require different service-specific tokens.")
         return cls(
             client_id=required("AZURE_CLIENT_ID"),
             ado_url=required("ADO_ORGANIZATION_URL").rstrip("/"),
             ado_project=required("ADO_PROJECT"),
+            ado_token=ado_token,
             ready_tag=required("ADO_READY_TAG"),
             work_item_type=required("ADO_WORK_ITEM_TYPE"),
             request_field=required("ADO_REQUEST_FIELD"),
@@ -158,8 +151,7 @@ class Settings:
             module_directories=tuple(sorted(set(directories))),
             allowed_repositories=frozenset(repository.casefold() for repository in repositories),
             profiles=profiles,
-            catalog_app=github_app("GITHUB_CATALOG"),
-            publisher_app=github_app("GITHUB_PUBLISHER"),
+            github_token=token,
             foundry_endpoint=endpoint,
             model_deployment=required("FOUNDRY_MODEL_DEPLOYMENT"),
             blob_endpoint=required("AGENT_BLOB_ENDPOINT"),
@@ -168,4 +160,5 @@ class Settings:
             queue_name=required("WORK_QUEUE_NAME"),
             table_name=required("STATE_TABLE_NAME"),
             catalog_container=required("CATALOG_CONTAINER_NAME"),
+            module_branch=branch,
         )
