@@ -85,6 +85,9 @@ class MemoryGitHub:
             tree_id = f"tree{self.counter}"
             entries = {item["path"]: dict(item) for item in self.trees[body["base_tree"]]}
             for entry in body["tree"]:
+                if "sha" in entry and entry["sha"] is None:
+                    del entries[entry["path"]]
+                    continue
                 data = entry["content"].encode()
                 sha = hashlib.sha1(data).hexdigest()
                 self.blobs[sha] = data
@@ -139,9 +142,36 @@ class PublishingTests(unittest.TestCase):
         self.record = {}
         self.arguments = {
             "task_id": 42, "fingerprint": "a" * 64, "repository": "example/workloads",
-            "directory": "stacks/dev", "base_branch": None, "content": '{"module": {}}\n',
+            "directory": "stacks/dev", "base_branch": None,
+            "content": 'terraform {\n  required_version = ">= 1.5"\n}\n',
             "previous": self.record, "checkpoint": self.record.update,
         }
+
+    def legacy_publication(self):
+        """Seed an open task PR and the ownership proof from the JSON renderer."""
+        content = b'{"module": {}}\n'
+        blob = hashlib.sha1(content).hexdigest()
+        self.github.blobs[blob] = content
+        self.github.trees["legacy-tree"] = [{
+            "path": "stacks/dev/agent-task-42.tf.json",
+            "mode": "100644", "type": "blob", "sha": blob,
+        }]
+        self.github.commits["legacy-head"] = {
+            "message": "Legacy JSON generation", "tree": {"sha": "legacy-tree"},
+        }
+        branch = "automation/ado-42-legacy"
+        self.github.branches[branch] = "legacy-head"
+        self.github.pulls.append({
+            "number": 1, "state": "open", "head": {"ref": branch}, "base": {"ref": "main"},
+            "body": "<!-- platform-automation-agent work-item:42 -->",
+            "html_url": "https://github.com/example/workloads/pull/1",
+        })
+        self.record.update({
+            "Repository": "example/workloads", "Directory": "stacks/dev",
+            "Branch": branch, "Head": "legacy-head",
+            "ContentHash": hashlib.sha256(content).hexdigest(),
+        })
+        return branch
 
     def test_ref_update_response_loss_recovers_without_duplicate_commits_or_prs(self):
         """Prove PendingCommit can recover an acknowledged-unknown Git mutation."""
@@ -154,6 +184,54 @@ class PublishingTests(unittest.TestCase):
         self.assertEqual(self.github.ref_updates, 1)
         self.assertEqual(len(self.github.pulls), 1)
         self.assertEqual(self.github.branches["main"], "base")
+        tree = self.github.trees[self.github.commits[first.head]["tree"]["sha"]]
+        self.assertEqual([entry["path"] for entry in tree], ["stacks/dev/agent-task-42.tf"])
+
+    def test_legacy_json_is_replaced_by_hcl_in_the_existing_pr(self):
+        branch = self.legacy_publication()
+        result = self.publisher.publish(**self.arguments)
+        tree = self.github.trees[self.github.commits[result.head]["tree"]["sha"]]
+        self.assertEqual(result.branch, branch)
+        self.assertEqual(len(self.github.pulls), 1)
+        self.assertEqual([entry["path"] for entry in tree], ["stacks/dev/agent-task-42.tf"])
+        self.assertEqual(self.github.blobs[tree[0]["sha"]], self.arguments["content"].encode())
+
+    def test_legacy_migration_recovers_a_lost_ref_update_without_duplicate_writes(self):
+        self.legacy_publication()
+        self.github.fail_after_ref = True
+        with self.assertRaises(IntegrationError):
+            self.publisher.publish(**self.arguments)
+        result = self.publisher.publish(**self.arguments)
+        self.assertEqual(self.publisher.publish(**self.arguments), result)
+        self.assertEqual(self.github.ref_updates, 1)
+        self.assertEqual(len(self.github.pulls), 1)
+
+    def test_changed_legacy_json_is_not_deleted(self):
+        branch = self.legacy_publication()
+        self.record["ContentHash"] = "unrecognized-content"
+        with self.assertRaisesRegex(RejectedRequest, "changed outside this agent"):
+            self.publisher.publish(**self.arguments)
+        self.assertEqual(self.github.branches[branch], "legacy-head")
+        self.assertEqual(self.github.ref_updates, 0)
+
+    def test_migration_does_not_replace_an_existing_hcl_file(self):
+        branch = self.legacy_publication()
+        existing = dict(self.github.trees["legacy-tree"][0])
+        existing["path"] = "stacks/dev/agent-task-42.tf"
+        self.github.trees["legacy-tree"].append(existing)
+        with self.assertRaises(RejectedRequest):
+            self.publisher.publish(**self.arguments)
+        self.assertEqual(self.github.branches[branch], "legacy-head")
+        self.assertEqual(self.github.ref_updates, 0)
+
+    def test_legacy_migration_requires_matching_repository_ownership(self):
+        self.legacy_publication()
+        self.github.branches["main"] = "legacy-head"
+        self.github.pulls[0]["state"] = "closed"
+        self.record["Repository"] = "other/workloads"
+        with self.assertRaisesRegex(RejectedRequest, "not owned"):
+            self.publisher.publish(**self.arguments)
+        self.assertEqual(self.github.ref_updates, 0)
 
     def test_human_branch_changes_are_not_overwritten(self):
         first = self.publisher.publish(**self.arguments)
@@ -170,7 +248,7 @@ class PublishingTests(unittest.TestCase):
         first = self.publisher.publish(**self.arguments)
         updated = {
             **self.arguments, "fingerprint": "b" * 64,
-            "content": '{"module": {"changed": {}}}\n',
+            "content": 'terraform {\n  required_version = ">= 1.6"\n}\n',
         }
         second = self.publisher.publish(**updated)
         self.assertEqual(first.branch, second.branch)

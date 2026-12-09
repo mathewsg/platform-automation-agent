@@ -17,9 +17,11 @@ from contextlib import nullcontext
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
+import hcl2
 import requests
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import UpdateMode
+from hcl2.utils import SerializationOptions
 
 from agent.boards import Boards
 from agent.catalog import Catalog, Module, Variable, build_catalog, module_source
@@ -102,6 +104,29 @@ def plan(**changes):
         **changes,
     }
     return GenerationPlan(**values)
+
+
+def hcl_document(content):
+    """Parse HCL blocks and decode the renderer's quoted string literals."""
+    document = hcl2.loads(content, serialization_options=SerializationOptions(
+        strip_string_quotes=False, explicit_blocks=False,
+        with_comments=False, preserve_heredocs=False,
+    ))
+
+    def unquote(value):
+        if isinstance(value, dict):
+            return {unquote(key): unquote(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [unquote(child) for child in value]
+        if isinstance(value, str) and value.startswith('"') and value.endswith('"'):
+            return json.loads(value)
+        return value
+
+    document = unquote(document)
+    document["module"] = {
+        name: body for block in document.get("module", []) for name, body in block.items()
+    }
+    return document
 
 
 def item(request=None):
@@ -230,13 +255,48 @@ class RequestAndRenderingTests(unittest.TestCase):
     def test_module_only_rendering_pins_sources_and_escapes_expressions(self):
         composition = plan()
         composition.modules[0].inputs[0].value_json = '"${file(\\"secret\\")} %{ if true }"'
-        output = json.loads(render(42, work_request(), composition, catalog(), PROFILE))
+        content = render(42, work_request(), composition, catalog(), PROFILE)
+        self.assertTrue(content.startswith("terraform {\n"))
+        output = hcl_document(content)
         self.assertEqual(set(output), {"terraform", "provider", "module"})
         module = output["module"]["ado_42_group"]
         self.assertEqual(module["source"], module_source("modules/group", COMMIT))
         self.assertEqual(module["name"], '$${file("secret")} %%{ if true }')
         self.assertEqual(module["location"], "uksouth")
         self.assertEqual(module["tags"], {"environment": "dev"})
+
+    def test_hcl_preserves_literal_types_special_strings_and_object_keys(self):
+        schemas = catalog()
+        schemas.modules["modules/group"].variables["settings"] = Variable(
+            required=True, type="any", description="Settings"
+        )
+        values = {
+            'odd.key"\\\n': "line\n\t\r\b\f\u0000\\b",
+            "unicode": "caf\u00e9 \U0001f600",
+            "__is_block__": True,
+            "values": [True, False, None, 7, 2.5, {}, []],
+            "literal": '${file("secret")} %{ if true }',
+        }
+        composition = plan()
+        composition.modules[0].inputs.append(
+            Assignment(name="settings", value_json=json.dumps(values))
+        )
+        output = hcl_document(render(42, work_request(), composition, schemas, PROFILE))
+        self.assertEqual(set(output), {"terraform", "provider", "module"})
+        self.assertEqual(output["module"]["ado_42_group"]["settings"], {
+            **values, "literal": '$${file("secret")} %%{ if true }',
+        })
+
+    def test_invalid_hcl_attribute_names_are_rejected_before_publication(self):
+        schemas = catalog()
+        name = 'invalid\n}\nresource "unexpected" "value" {'
+        schemas.modules["modules/group"].variables[name] = Variable(
+            required=True, type="string", description="Invalid fixture identifier"
+        )
+        composition = plan()
+        composition.modules[0].inputs.append(Assignment(name=name, value_json='"literal"'))
+        with self.assertRaisesRegex(RejectedRequest, "HCL identifier"):
+            render(42, work_request(), composition, schemas, PROFILE)
 
     def test_missing_module_or_incomplete_capability_blocks(self):
         composition = plan()
@@ -277,7 +337,9 @@ class RequestAndRenderingTests(unittest.TestCase):
                 "literal": "${untrusted.expression}",
             }))],
         ))
-        output = json.loads(render(42, work_request(), composition, schemas, PROFILE))
+        content = render(42, work_request(), composition, schemas, PROFILE)
+        output = hcl_document(content)
+        self.assertRegex(content, r"\bid\s*=\s*module\.ado_42_group\.id\b")
         self.assertEqual(
             output["module"]["ado_42_consumer"]["settings"],
             {"id": "${module.ado_42_group.id}", "literal": "$${untrusted.expression}"},
@@ -348,7 +410,7 @@ class CatalogTests(unittest.TestCase):
             for selectors in (("modules/group",), ("modules/*",)):
                 with self.subTest(source=source, selectors=selectors):
                     result = build_catalog(github, COMMIT, selectors)
-                    output = json.loads(render(42, work_request(), plan(), result, PROFILE))
+                    output = hcl_document(render(42, work_request(), plan(), result, PROFILE))
                     self.assertEqual(output["module"], {
                         "ado_42_group": {
                             "source": (

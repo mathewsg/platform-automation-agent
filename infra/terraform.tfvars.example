@@ -12,11 +12,12 @@ function_plan_sku = "EP1"
 function_bootstrap_only = true
 deployment_revision    = 1
 
+# 100,000 TPM for GPT-4.1-mini Standard; confirm available regional quota.
 model = {
   name     = "gpt-4.1-mini"
   version  = "2025-04-14"
   sku_name = "Standard"
-  capacity = 10
+  capacity = 100
 }
 
 azure_devops_organization_url = "https://dev.azure.com/REPLACE_ORGANIZATION"

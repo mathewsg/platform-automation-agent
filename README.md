@@ -11,7 +11,7 @@ Azure Boards -> timer Function -> Storage Queue -> queue Function
                                                     |
                        approved module catalog + Foundry model
                                                     |
-                       controlled Terraform JSON renderer
+                       controlled Terraform HCL renderer
                                                     |
                        approved GitHub repository -> branch -> draft PR
                                                     |
@@ -226,7 +226,9 @@ The Azure DevOps rich-text editor can store indentation as HTML `&nbsp;` entitie
 - Never put credentials or secret values in work-item requests or Terraform inputs; use approved module-supported secret references.
 - To use an existing custom text field instead of the description, set `request_field` in tfvars.
 
-The output is `agent-task-<id>.tf.json`. Terraform JSON configuration is native Terraform, not a plan/state file. A controlled JSON renderer can create only approved module compositions and provider/version configuration; the model cannot emit resource blocks, scripts, alternate module sources, or raw HCL. Literal interpolation sequences are escaped; module-output expressions are constructed only from declared catalog outputs.
+The output is `agent-task-<id>.tf`, containing readable native Terraform HCL. A controlled renderer can create only approved module compositions and provider/version blocks; the model cannot emit resource blocks, scripts, alternate module sources, or arbitrary HCL. Strings and object keys are quoted/escaped safely, literal interpolation sequences stay literal, and module-output references are constructed as typed HCL expressions from declared catalog outputs. Foundry's structured composition and internal cache artifacts still use JSON; the code published to GitHub does not.
+
+On regeneration, an agent-owned `agent-task-<id>.tf.json` is replaced by the HCL file in one Git commit, reusing an existing open task PR. Migration requires matching repository/directory ownership and the previously recorded content hash; human edits, unrelated Terraform files, or both formats already present block publication instead of being overwritten. Do not manually delete the old file before retrying.
 
 Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags/location/subscription cannot be overridden by the request. The runtime does not run HCL linting or Terraform commands.
 
@@ -260,11 +262,21 @@ The catalog is cached immutably in Blob Storage using the resolved commit and co
 - Requests are re-read before publishing; superseded queue messages do not publish.
 - The queue retries up to five deliveries. A poison handler reports final failure. Lost enqueues are recovered after five minutes; interrupted processing/retry records are reconciled after thirty minutes.
 - Status is written as an idempotent Boards comment. Existing process states are not changed and tasks are not automatically closed.
-- The rich-text parsing fix and generated-source-only policy update advance the request-policy version so earlier outcomes/cached compositions are not reused. After deploying the updated app, re-add the ready tag to retry a previously rejected task, including one blocked by a platform module's external dependency. No description rewrite, module-repository change, or Table Storage deletion is needed for that retry.
+- Parser, source-policy, and output-format updates advance the request-policy version so earlier outcomes/cached compositions are not reused. After deploying the updated app, re-add the ready tag to regenerate a task with native HCL or retry one blocked by a platform module's external dependency. No description rewrite, module-repository change, or Table Storage deletion is needed for that retry.
 - The ready tag is removed on publication, rejection, or final failure. Correct the issue and re-add the tag to retry the same snapshot. If the fix requires a newer module branch commit, edit the request or create a new task before requeueing.
 - `PR created` means publication succeeded, **not** that validation passed. The app does not wait for or poll GitHub checks.
 
 Monitor the three Functions (`PollBoards`, `GenerateTerraform`, `ReportFailedRequest`) in Application Insights. Logs contain task IDs and request fingerprints rather than generated code or credentials. Destination repositories remain responsible for private-module authentication, source-policy checks, Terraform validation/plan, and review.
+
+### Foundry rate limits (HTTP 429)
+
+An HTTP 429 from Foundry is a throttling response, not a Boards pickup or module-source rejection. Check the deployment's tokens-per-minute (TPM) and requests-per-minute (RPM) allocation, as well as available subscription quota for the same model, region, and deployment type. The full catalog contributes to input-token usage.
+
+The example uses `capacity = 100` inside the `model` object, allocating 100,000 TPM for this GPT-4.1-mini Standard deployment rather than 10,000 TPM at capacity 10. Capacity units are model-specific. Review and apply a normal Terraform plan after adjusting this value; keep the existing model, placement, and `function_bootstrap_only = false` for an already-published app.
+
+Queue failures are retried after two minutes, up to five deliveries. Let an active request retry after the capacity update instead of repeatedly requeueing it manually. If bounded retries have already ended and the agent removed the ready tag, re-add `Terraform-Ready` and save. No request edit or state deletion is needed for a capacity-only change.
+
+Standard is pay-as-you-go: allocating more rate-limit quota is not a fixed-price PTU reservation. Charges depend on token usage, and allowing higher throughput can permit higher consumption. Increasing the allocation does not guarantee that all transient throttling disappears. See [Azure OpenAI quota and rate limits](https://learn.microsoft.com/en-us/azure/foundry-classic/openai/how-to/quota).
 
 ## Development checks
 

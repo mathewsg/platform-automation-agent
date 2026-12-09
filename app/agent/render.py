@@ -1,4 +1,4 @@
-"""Construct native Terraform JSON from an untrusted structured composition.
+"""Construct native Terraform HCL from an untrusted structured composition.
 
 This is the module-only enforcement boundary: source URLs, provider settings,
 and root block kinds come from application policy, not model-written HCL.
@@ -7,6 +7,7 @@ validation, provider execution, and planning remain the GitHub workflow's job.
 """
 
 import json
+from itertools import groupby
 from typing import Any
 
 from .catalog import Catalog, module_source
@@ -14,6 +15,33 @@ from .errors import RejectedRequest
 from .models import DeploymentProfile, GenerationPlan, WorkRequest
 
 RESERVED_INPUTS = {"source", "version", "count", "for_each", "depends_on", "providers"}
+HCL_ESCAPES = {
+    **{code: f"\\u{code:04x}" for code in range(32)},
+    ord("\\"): "\\\\", ord('"'): '\\"',
+    ord("\n"): "\\n", ord("\r"): "\\r", ord("\t"): "\\t",
+}
+
+
+def _identifier(value: str) -> bool:
+    return value.replace("-", "_").isidentifier()
+
+
+def _quoted(value: str) -> str:
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        raise RejectedRequest("Input strings must contain valid Unicode.", "Needs information")
+    value = value.replace("${", "$${").replace("%{", "%%{")
+    # HCL does not support JSON's short \b and \f string escapes.
+    return '"' + value.translate(HCL_ESCAPES) + '"'
+
+
+def _attributes(values: dict[str, str], indent: int) -> str:
+    lines: list[str] = []
+    # Terraform aligns contiguous single-line assignments, not multiline values.
+    for multiline, group in groupby(values.items(), key=lambda item: "\n" in item[1]):
+        entries = list(group)
+        width = 0 if multiline else max(len(key) for key, _ in entries)
+        lines.extend(f"{' ' * indent}{key:<{width}} = {value}" for key, value in entries)
+    return "\n".join(lines)
 
 
 def _invalid_constant(constant: str) -> None:
@@ -28,7 +56,7 @@ def render(
     catalog: Catalog,
     profile: DeploymentProfile,
 ) -> str:
-    """Preflight a composition and return one standalone Terraform JSON root.
+    """Preflight a composition and return one standalone Terraform HCL root.
 
     Every requested capability and explicit module must be accounted for. Inputs
     must belong to catalog interfaces, required values must exist, and profile
@@ -65,8 +93,8 @@ def render(
     names = {name: f"ado_{task_id}_{name}" for name in selected}
     dependencies: dict[str, set[str]] = {name: set() for name in selected}
 
-    def value(node: Any, owner: str, depth: int = 0) -> Any:
-        """Resolve tagged output references while preserving ordinary JSON data.
+    def value(node: Any, owner: str, depth: int = 0, indent: int = 2) -> str:
+        """Encode literals and construct only catalog-checked output expressions.
 
         The owner dependency set records only references built by this function,
         allowing cycle detection without evaluating arbitrary Terraform syntax.
@@ -91,17 +119,33 @@ def render(
                     or output not in catalog.modules[selected[target].module_path].outputs
                 ):
                     raise RejectedRequest("A module output reference is not available in the catalog.", "Needs information")
+                if not _identifier(output):
+                    raise RejectedRequest("A module output name is not a valid HCL identifier.", "Needs information")
                 dependencies[owner].add(target)
-                return "${module." + names[target] + "." + output + "}"
-            return {key: value(child, owner, depth + 1) for key, child in node.items()}
+                return "module." + names[target] + "." + output
+            if not node:
+                return "{}"
+            entries = {
+                key if _identifier(key) else _quoted(key): value(child, owner, depth + 1, indent + 2)
+                for key, child in node.items()
+            }
+            return "{\n" + _attributes(entries, indent + 2) + "\n" + " " * indent + "}"
         if isinstance(node, list):
-            return [value(child, owner, depth + 1) for child in node]
+            if not node:
+                return "[]"
+            items = [
+                " " * (indent + 2) + value(child, owner, depth + 1, indent + 2) + ","
+                for child in node
+            ]
+            return "[\n" + "\n".join(items) + "\n" + " " * indent + "]"
         if isinstance(node, str):
-            # JSON quoting alone does not disable Terraform template interpolation.
-            return node.replace("${", "$${").replace("%{", "%%{")
-        return node
+            return _quoted(node)
+        try:
+            return json.dumps(node, allow_nan=False)
+        except ValueError as error:
+            raise RejectedRequest("Module inputs must use finite JSON numbers.", "Needs information") from error
 
-    modules: dict[str, dict[str, Any]] = {}
+    modules: dict[str, dict[str, str]] = {}
     for name, selection in selected.items():
         schema = catalog.modules[selection.module_path]
         assignments = {assignment.name: assignment for assignment in selection.inputs}
@@ -110,6 +154,8 @@ def render(
         unknown = set(assignments) - schema.variables.keys()
         if unknown or set(assignments) & RESERVED_INPUTS:
             raise RejectedRequest("A selected module has unavailable or reserved inputs.", "Needs information")
+        if any(not _identifier(key) for key in assignments):
+            raise RejectedRequest("A module input name is not a valid HCL identifier.", "Needs information")
         arguments: dict[str, Any] = {}
         for key, assignment in assignments.items():
             try:
@@ -144,7 +190,7 @@ def render(
                 "Needs information",
             )
         modules[names[name]] = {
-            "source": module_source(selection.module_path, catalog.commit),
+            "source": _quoted(module_source(selection.module_path, catalog.commit)),
             **{key: value(node, name) for key, node in arguments.items()},
         }
 
@@ -156,16 +202,23 @@ def render(
             raise RejectedRequest("Module output references contain a cycle.", "Needs information")
         remaining -= ready
     # This fixed root shape offers no resource, data, or provisioner entry point.
-    document = {
-        "terraform": {
-            "required_version": ">= 1.5",
-            "required_providers": {
-                "azurerm": {"source": "hashicorp/azurerm", "version": profile.azurerm_version}
-            },
-        },
-        "provider": {
-            "azurerm": {"features": {}, "subscription_id": profile.subscription_id}
-        },
-        "module": modules,
-    }
-    return json.dumps(document, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+    blocks = [
+        "terraform {\n"
+        '  required_version = ">= 1.5"\n\n'
+        "  required_providers {\n"
+        "    azurerm = {\n"
+        '      source  = "hashicorp/azurerm"\n'
+        f"      version = {_quoted(profile.azurerm_version)}\n"
+        "    }\n"
+        "  }\n"
+        "}",
+        'provider "azurerm" {\n'
+        "  features {}\n\n"
+        f"  subscription_id = {_quoted(profile.subscription_id)}\n"
+        "}",
+    ]
+    blocks.extend(
+        f'module "{name}" {{\n{_attributes(arguments, 2)}\n}}'
+        for name, arguments in modules.items()
+    )
+    return "\n\n".join(blocks) + "\n"

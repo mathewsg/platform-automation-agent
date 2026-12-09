@@ -174,7 +174,8 @@ class Publisher:
         else:
             ref_response.close()
             head = base_sha
-        filename = f"{directory}/agent-task-{task_id}.tf.json"
+        filename = f"{directory}/agent-task-{task_id}.tf"
+        legacy_filename = f"{filename}.json"
         content_hash = hashlib.sha256(content.encode()).hexdigest()
         commit_message = f"Generate Terraform for ADO {task_id}\n\nplatform-agent-request:{fingerprint}"
         current_commit = self.github.get(repository, f"/git/commits/{head}")
@@ -185,19 +186,32 @@ class Publisher:
             raise RejectedRequest("Repository tree is too large to safely inspect the destination.", "Needs information")
         # Path checks protect a standalone root without interpreting Terraform code.
         current_file: dict[str, Any] | None = None
+        legacy_file: dict[str, Any] | None = None
         for entry in current_tree.get("tree", []):
             path = str(entry["path"])
             within = path == directory or path.startswith(f"{directory}/")
             ancestor = directory.startswith(f"{path}/")
             if (within or ancestor) and entry["mode"] in ("120000", "160000"):
                 raise RejectedRequest("Destination paths cannot contain symlinks or submodules.")
-            if within and path.endswith((".tf", ".tf.json")) and path != filename:
+            if within and path.endswith((".tf", ".tf.json")) and path not in (filename, legacy_filename):
                 raise RejectedRequest(
                     "Use a dedicated Terraform directory without other Terraform files. Existing code will not be overwritten.",
                     "Needs information",
                 )
             if path == filename:
                 current_file = entry
+            elif path == legacy_filename:
+                legacy_file = entry
+        if current_file and legacy_file:
+            raise RejectedRequest(
+                "Both HCL and legacy JSON task files exist. Resolve them before retrying; no files were overwritten.",
+                "Needs information",
+            )
+        if legacy_file and (
+            previous.get("Repository", "").casefold() != repository.casefold()
+            or previous.get("Directory") != directory
+        ):
+            raise RejectedRequest("The legacy JSON file is not owned by this task's publication record.")
         if current_commit.get("message") == commit_message and current_file:
             # A matching message alone is insufficient proof of an agent-owned write.
             if head not in (previous.get("Head"), previous.get("PendingCommit")):
@@ -209,9 +223,10 @@ class Publisher:
         else:
             if branch_exists and previous.get("Head") != head and head != base_sha:
                 raise RejectedRequest("The automation branch has unrecognized or human changes. No files were overwritten.")
-            if current_file:
+            owned_file = current_file or legacy_file
+            if owned_file:
                 actual_hash = hashlib.sha256(
-                    self._blob_content(repository, str(current_file["sha"]))
+                    self._blob_content(repository, str(owned_file["sha"]))
                 ).hexdigest()
                 if previous.get("ContentHash") != actual_hash:
                     raise RejectedRequest("The destination file has changed outside this agent. No files were overwritten.")
@@ -227,12 +242,19 @@ class Publisher:
                     json={"ref": f"refs/heads/{branch}", "sha": base_sha},
                 )
                 created.close()
+            changes: list[dict[str, Any]] = [
+                {"path": filename, "mode": "100644", "type": "blob", "content": content}
+            ]
+            if legacy_file:
+                changes.append({
+                    "path": legacy_filename, "mode": legacy_file["mode"], "type": "blob", "sha": None,
+                })
             tree = json_object(
                 self.github.request(
                     "POST", repository, "/git/trees", accepted=(201,),
                     json={
                         "base_tree": current_commit["tree"]["sha"],
-                        "tree": [{"path": filename, "mode": "100644", "type": "blob", "content": content}],
+                        "tree": changes,
                     },
                 ),
                 "GitHub",

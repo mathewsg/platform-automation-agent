@@ -72,8 +72,8 @@ class Settings:
         redefine a request.
         """
         value = {
-            # Nested dependencies no longer prevent approved module selection.
-            "version": 4,
+            # HCL publication must not reuse outcomes from the JSON output format.
+            "version": 5,
             "organization": self.ado_url.casefold(),
             "project": self.ado_project.casefold(),
             "request_field": self.request_field,

@@ -18,7 +18,7 @@ The private module repository currently returns 404 through the available GitHub
 
 Use a custom Python agent hosted in standard Azure Functions, with a timer-triggered poller, Azure Storage Queue, and queue-triggered processing. Azure Table Storage holds processing state; Durable Functions is not required. Microsoft Foundry supplies the Azure-hosted reasoning model through its Responses API.
 
-The AI proposes a structured module composition. Deterministic application code owns authorization, module-availability and input preflight checks, safe module-source construction, native Terraform JSON rendering, and external writes. It does not validate generated Terraform. A prompt alone must never enforce the module restriction.
+The AI proposes a structured module composition. Deterministic application code owns authorization, module-availability and input preflight checks, safe module-source construction, native Terraform HCL rendering, and external writes. It does not validate generated Terraform. A prompt alone must never enforce the module restriction.
 
 ```text
  Azure DevOps Boards
@@ -108,7 +108,7 @@ An unreadable repository produces an access/configuration error, not a "module u
 3. Give the model relevant schemas and request a structured composition: module identifiers, typed inputs, and output references checked against the catalog. Do not accept arbitrary raw HCL from the model.
 4. Verify that every requested capability and workload dependency can be implemented with available modules. Ambiguous matches require clarification.
 5. Construct module sources in application code. Every generated source must resolve to an approved directory in the approved repository at the approved full commit SHA.
-6. Render only approved root composition/configuration using native `.tf.json` syntax. The renderer exposes no mechanism for the model to emit direct resource/data/provisioner blocks, arbitrary scripts, alternative module sources, or raw HCL. Literal interpolation is escaped and output references are built from declared catalog outputs.
+6. Render only approved root composition/configuration as readable `.tf` HCL. The renderer exposes no mechanism for the model to emit direct resource/data/provisioner blocks, arbitrary scripts, alternative module sources, or arbitrary HCL. Literal strings/keys are safely escaped, and typed output expressions are built only from declared catalog outputs. On regeneration, ownership/hash-verified legacy JSON output is replaced atomically instead of leaving duplicate configurations.
 7. Treat dependencies inside approved platform modules as their implementation, not as generated code. Do not traverse or restrict their sources: local paths, other Git repositories, and Terraform Registry modules are allowed. Platform-module maintainers and GitHub workflows own their review and validation.
 8. Use a dedicated destination directory with no unrelated Terraform files, or update the same task's managed file. Existing hand-written stack editing is outside the first version. GitHub owns generated-code compatibility/policy checks; never rewrite unrelated infrastructure to make checks pass.
 9. Keep module-availability and publishing-authorization checks in the app before any branch or PR is created. These are request/catalog guardrails, not generated-code validation.
@@ -187,7 +187,7 @@ Implementation approval does not by itself authorize Azure provisioning or paid 
 
 ## 8. Acceptance criteria
 
-- A supported task creates exactly one automation branch and PR in the task's approved target repository, with every workload module source pinned to the approved repository commit.
+- A supported task creates exactly one automation branch and PR in the task's approved target repository, containing native `.tf` HCL with every workload module source pinned to the approved repository commit.
 - A missing module blocks the task with a precise explanation and creates no code, branch, or PR.
 - Missing inputs and inaccessible repositories receive distinct, accurate statuses.
 - Platform modules may depend on external repositories or registries without blocking catalog approval. Generated module calls remain pinned to the approved platform repository; the controlled renderer cannot emit direct workload resources or arbitrary model-supplied HCL.

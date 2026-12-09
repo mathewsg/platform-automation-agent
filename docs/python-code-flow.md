@@ -21,7 +21,7 @@ Start with the entry point, follow the coordinator, and then read the component 
 | [storage.py](../app/agent/storage.py) | Coordinate ownership, queue delivery, checkpoints, and immutable artifacts | `Storage.schedule`, `Storage.claim`, `Storage.checkpoint`, `Storage.complete` |
 | [catalog.py](../app/agent/catalog.py) | Resolve pinned module selectors and parse selected interfaces | `resolve_module_directories`, `build_catalog`, `module_source` |
 | [planner.py](../app/agent/planner.py) | Request a typed composition from Foundry, without giving it tools | `Planner.compose`, `INSTRUCTIONS` |
-| [render.py](../app/agent/render.py) | Enforce composition policy and construct native Terraform JSON | `render` |
+| [render.py](../app/agent/render.py) | Enforce composition policy and construct native Terraform HCL | `render` |
 | [github.py](../app/agent/github.py) | Resolve module branch heads, authenticate Apps, and safely publish PRs | `GitHub.branch_commit`, `Publisher.publish`, `Publication` |
 | [http.py](../app/agent/http.py) | Bound HTTP requests, classify failures, and consume JSON responses | `Http.request`, `json_object` |
 | [errors.py](../app/agent/errors.py) | Separate rejected requests from retryable/permanent integration failures | `RejectedRequest`, `IntegrationError` |
@@ -53,7 +53,7 @@ Functions host
   |                -> load/build approved Catalog
   |                -> check explicitly required modules
   |                -> load cached plan or Planner.compose()
-  |                -> render() -> native Terraform JSON
+  |                -> render() -> native Terraform HCL
   |                -> persist accepted composition
   |                -> re-read request for changes
   |                -> Publisher.publish()
@@ -236,11 +236,11 @@ Input `value_json` values are decoded as literals. The only expression escape ha
 }
 ```
 
-This is an illustrative instance/output pair. The renderer must find the real names in the selected composition/catalog before constructing an expression such as `${module.ado_123_group.id}`. Markers can be nested in objects/lists.
+This is an illustrative instance/output pair. The renderer must find the real names in the selected composition/catalog before constructing a native HCL expression such as `module.ado_123_group.id`. Markers can be nested in objects/lists; references are not quoted string templates, so object/list-valued outputs retain their types.
 
-Ordinary `${` and `%{` sequences are escaped so model-supplied strings do not become Terraform expressions merely because they appear in JSON.
+Ordinary `${` and `%{` sequences are escaped so model-supplied strings stay literal. String/control-character escapes use HCL syntax, object keys are safely encoded, and dynamic attribute/output names must be HCL identifiers.
 
-The resulting `agent-task-123.tf.json` contains only application-constructed `terraform`, `provider`, and `module` roots. There is no model-controlled root for resources, data sources, provisioners, or scripts. The accepted composition is persisted **after rendering succeeds and before publication**.
+The resulting `agent-task-123.tf` contains only application-constructed `terraform`, `provider`, and `module` blocks. There is no model-controlled root for resources, data sources, provisioners, or scripts. The accepted composition is persisted as internal JSON **after rendering succeeds and before publication**; that cache format does not determine the published file format.
 
 These checks are construction/request guardrails. They do not execute variable validation expressions, providers, module scripts, Terraform validation, or a plan.
 
@@ -261,13 +261,15 @@ The shared credential necessarily has Contents/Pull requests write permissions a
 3. Read the branch commit/tree and inspect the destination.
 4. Reject symlinks/submodules, unrelated Terraform files, and unrecognized branch/file changes.
 5. Checkpoint repository, directory, branch, and current head.
-6. Create the branch if absent, construct a Git tree containing the managed file change, and create its commit.
+6. Create the branch if absent, construct a Git tree containing the managed HCL file change, and create its commit. If the task previously published JSON, remove only its ownership/hash-verified legacy file in that same tree update; both formats are never deliberately left active together.
 7. Persist `PendingCommit` **before** moving the branch reference.
 8. Update the reference with `force: false`, then checkpoint the new head/content hash and clear the pending marker.
 9. Find the task-marked PR, create a draft if absent, or update the existing PR body/fingerprint.
 10. Return `Publication` with link and integrity proofs.
 
 The dedicated target directory rule is structural: this version does not merge generated configuration into existing hand-written stacks. Repository-wide Terraform compatibility is GitHub's responsibility.
+
+Legacy migration requires matching repository/directory proofs as well as the saved content hash. If both task formats already exist or a human changed the legacy file, publication stops before mutation. The normal pending-commit recovery also covers a lost response after the atomic JSON-to-HCL ref update.
 
 ### Why the pending commit matters
 
@@ -322,8 +324,8 @@ After a reported terminal outcome, the ready tag is removed. Correct the issue a
 
 The test files use fictional module paths and fake services, not evidence about the private repository's real inventory.
 
-- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise real Boards rich-text indentation, preservation of quoted data, safe JSON diagnostics, PAT-authenticated reads/reporting, service-token separation, wildcard discovery/cache scope, branch pin recovery, capability accounting, profile enforcement, allowed internal dependencies with restricted generated sources, duplicate delivery, and interrupted-state recovery.
-- [Publisher/download tests](../tests/test_publishing.py) simulate a remote ref update followed by a lost response, verify shared direct PAT headers and reader mutation guards, protect human edits, check branch-head response shapes, and check credential-safe download errors.
+- [Request/catalog/renderer/workflow/state tests](../tests/test_agent.py) exercise real Boards rich-text indentation, preservation of quoted data, safe JSON diagnostics, native HCL literals/identifiers/references, PAT-authenticated reads/reporting, service-token separation, wildcard discovery/cache scope, branch pin recovery, capability accounting, profile enforcement, allowed internal dependencies with restricted generated sources, duplicate delivery, and interrupted-state recovery.
+- [Publisher/download tests](../tests/test_publishing.py) simulate remote ref updates followed by lost responses, including atomic legacy JSON-to-HCL migration, verify shared direct PAT headers and reader mutation guards, protect human edits, check branch-head response shapes, and check credential-safe download errors.
 - See [development checks](../README.md#development-checks) for the normal test/type-check commands.
 - [Terraform publishing tests](../infra/tests/publishing.tftest.hcl) use mocked providers and fake credentials to check bootstrap-without-code, revisioned publication, and legacy-filename recovery without Azure changes.
 
