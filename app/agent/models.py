@@ -98,6 +98,11 @@ class WorkRequest(StrictModel):
         return value
 
 
+# Discovery proposes paths, not module availability or Terraform input values.
+class ModuleCandidates(StrictModel):
+    module_paths: list[str]
+
+
 # JSON text keeps arbitrary input values out of the model's structural schema.
 # The renderer later decodes literals or a narrowly defined output-reference tag.
 class Assignment(StrictModel):

@@ -196,6 +196,8 @@ On a cache miss, `build_catalog`:
 5. Extracts variable names/types/defaults/validation/sensitivity metadata, output names, and parsed Terraform configuration metadata.
 6. Adds bounded README context and returns the selectable module catalog.
 
+The full catalog is cached independently of the size of one model prompt. Existing archive/file limits still bound indexing. Prompt budgeting belongs to `Planner`, not `build_catalog`, so a large approved inventory does not fail before request-specific selection.
+
 `module_directories = ["modules/*"]` selects only immediate child directories containing Terraform definitions at that pinned commit. Wildcards are not recursive: `modules/group/internal` is not selected by `modules/*`. Automatic discovery excludes hidden path components and components named `example`, `examples`, `test`, or `tests`, case-insensitively. These exclusions concern wildcard discovery; exact administrator-selected directories retain their existing behavior.
 
 The exact path `modules/naming` is additionally excluded from wildcard discovery and rejected as an explicit selector. It remains usable inside resource modules; declared naming inputs on those resource modules are indexed normally. No other module path or naming-related input is excluded.
@@ -216,7 +218,15 @@ The composition artifact key is:
 v3/requests/<table-partition>/<task-id>/<request-fingerprint>/<target-source-head>/<module-commit>.json
 ```
 
-A successful composition is keyed by request, target-repository source head, and module SHA. Reusing it avoids another model call and keeps retries tied to the same immutable code. Otherwise `Planner.compose` sends the request, profile, catalog, and optional bounded target-module context to the Azure OpenAI v1 Responses endpoint:
+A successful composition is keyed by request, target-repository source head, and module SHA. Reusing it avoids another model call and keeps retries tied to the same immutable code. Otherwise `Planner.compose` builds a bounded JSON input for the Azure OpenAI v1 Responses endpoint:
+
+1. Use the complete approved interfaces; updates need only the explicitly authorized existing module paths. Preserve their existing, redacted target-module context.
+2. Reduce optional README excerpts if necessary to meet the 160,000-character application input budget. Never truncate variable types, descriptions, defaults, validations, output names, or provider metadata.
+3. If a create request still cannot fit, send a complete discovery index (all approved paths, input/output names, bounded README descriptions) using the strict `ModuleCandidates` schema. Validate candidate paths and retain every explicitly required path.
+4. Send complete candidate interfaces and the full discovery index using `GenerationPlan`. Reject a composition that guesses an interface not provided. Candidate omission alone cannot produce a module-unavailable verdict; unresolved coverage requires clarification.
+5. If required interfaces still exceed the budget even without README text, stop before composition and request smaller tasks, without publishing a partial solution.
+
+Compaction and direct update scoping need no extra inference. Discovery adds one inference only for create contexts whose complete contracts cannot fit. Every input is checked against the same budget before HTTP:
 
 - Managed identity authenticates inference.
 - `GenerationPlan` supplies the strict output JSON schema.

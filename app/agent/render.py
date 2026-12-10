@@ -6,8 +6,10 @@ Checks concern request completeness and safe construction. Generated-code
 validation, provider execution, and planning remain the GitHub workflow's job.
 """
 
+import ast
 import json
 import hashlib
+import math
 from collections.abc import Iterable
 from itertools import chain, groupby
 from typing import Any
@@ -51,6 +53,40 @@ def _attributes(values: dict[str, str], indent: int) -> str:
 def _invalid_constant(constant: str) -> None:
     """Reject NaN/Infinity, which Python's JSON decoder otherwise accepts."""
     raise ValueError(f"Non-JSON numeric constant: {constant}")
+
+
+def _json_literal(node: Any, depth: int = 0) -> bool:
+    """Allow only finite JSON-compatible values after tolerant fallback parsing."""
+    if depth > 30:
+        return False
+    if node is None or isinstance(node, (bool, str)):
+        return True
+    if isinstance(node, int):
+        return True
+    if isinstance(node, float):
+        return math.isfinite(node)
+    if isinstance(node, list):
+        return all(_json_literal(child, depth + 1) for child in node)
+    if isinstance(node, dict):
+        return all(
+            isinstance(key, str) and _json_literal(child, depth + 1)
+            for key, child in node.items()
+        )
+    return False
+
+
+def _decode_assignment(value_json: str, key: str) -> Any:
+    """Decode JSON first, then tolerate Python-style literals from model drift."""
+    try:
+        return json.loads(value_json, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        try:
+            literal = ast.literal_eval(value_json)
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
+            raise RejectedRequest(f"Input {key} must contain a JSON value.", "Needs information") from error
+        if not _json_literal(literal):
+            raise RejectedRequest(f"Input {key} must contain a JSON value.", "Needs information")
+        return literal
 
 
 def check_root_module_paths(paths: Iterable[str]) -> None:
@@ -242,13 +278,7 @@ def render(
             raise RejectedRequest("A module input name is not a valid HCL identifier.", "Needs information")
         arguments: dict[str, Any] = {}
         for key, assignment in assignments.items():
-            try:
-                decoded = json.loads(
-                    assignment.value_json,
-                    parse_constant=_invalid_constant,
-                )
-            except (ValueError, RecursionError) as error:
-                raise RejectedRequest(f"Input {key} must contain a JSON value.", "Needs information") from error
+            decoded = _decode_assignment(assignment.value_json, key)
             if key == "tags" and isinstance(decoded, dict) and any(
                 tag in profile.tags and isinstance(child, dict) and "$remove" in child
                 for tag, child in decoded.items()

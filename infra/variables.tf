@@ -211,6 +211,12 @@ variable "log_retention_days" {
   description = "Log Analytics retention."
 }
 
+variable "enable_run_usage_workbook" {
+  type        = bool
+  default     = true
+  description = "Deploy an Application Insights workbook that shows per-run Foundry token usage and function outcomes."
+}
+
 variable "tags" {
   type        = map(string)
   default     = {}

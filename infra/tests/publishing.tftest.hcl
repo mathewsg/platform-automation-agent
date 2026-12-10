@@ -79,6 +79,17 @@ run "publishing_selects_a_revisioned_package" {
     condition     = endswith(azurerm_linux_function_app.agent.zip_deploy_file, "-r1.zip") && output.application_deployment_enabled
     error_message = "The publishing phase must request the revisioned ZIP."
   }
+  assert {
+    condition = (
+      azurerm_linux_function_app.agent.app_settings["REQUESTS_CA_BUNDLE"] == "/etc/ssl/certs/ca-certificates.crt" &&
+      azurerm_linux_function_app.agent.app_settings["SSL_CERT_FILE"] == azurerm_linux_function_app.agent.app_settings["REQUESTS_CA_BUNDLE"]
+    )
+    error_message = "Published Linux Functions must use the system CA bundle for Requests and Python SSL, independently of mounted application dependencies."
+  }
+  assert {
+    condition     = length(azurerm_application_insights_workbook.run_usage) == 1
+    error_message = "Publishing should provision the run usage workbook when enabled."
+  }
 }
 
 run "legacy_revision_preserves_the_original_filename" {
@@ -107,4 +118,15 @@ run "reject_fractional_deployment_revision" {
     deployment_revision = 1.5
   }
   expect_failures = [var.deployment_revision]
+}
+
+run "workbook_can_be_disabled" {
+  command = plan
+  variables {
+    enable_run_usage_workbook = false
+  }
+  assert {
+    condition     = length(azurerm_application_insights_workbook.run_usage) == 0
+    error_message = "Disabling the workbook should return null outputs."
+  }
 }

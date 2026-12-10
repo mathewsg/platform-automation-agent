@@ -73,8 +73,8 @@ class Settings:
         redefine a request.
         """
         value = {
-            # Root defaults, variable files, and explicit existing-module updates.
-            "version": 7,
+            # Request-scoped context retains the full approved module inventory.
+            "version": 8,
             "organization": self.ado_url.casefold(),
             "project": self.ado_project.casefold(),
             "request_field": self.request_field,

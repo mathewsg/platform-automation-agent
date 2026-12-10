@@ -33,6 +33,7 @@ from agent.models import (
     Assignment, Coverage, DeploymentProfile, GenerationPlan, ModuleSelection,
     QueueMessage, WorkItem, WorkRequest, parse_request,
 )
+from agent.planner import MAX_INPUT_CHARACTERS, Planner
 from agent.render import render
 from agent.service import Agent
 from agent.storage import Claim, Storage
@@ -363,6 +364,24 @@ class RequestAndRenderingTests(unittest.TestCase):
             **values, "literal": '$${file("secret")} %%{ if true }',
         })
 
+    def test_python_style_literals_from_model_are_coerced_to_json_values(self):
+        schemas = catalog()
+        schemas.modules["modules/group"].variables["private_endpoints_manage_dns_zone_group"] = Variable(
+            required=False, type="bool", description="Manage private DNS zone group", default=True,
+        )
+        composition = plan()
+        composition.modules[0].inputs.append(
+            Assignment(name="private_endpoints_manage_dns_zone_group", value_json="False")
+        )
+        output = hcl_document(render(42, work_request(), composition, schemas, PROFILE))
+        self.assertIs(output["module"]["ado_42_group"]["private_endpoints_manage_dns_zone_group"], False)
+
+    def test_non_json_expressions_still_require_valid_json_value(self):
+        composition = plan()
+        composition.modules[0].inputs[0].value_json = "module.group.id"
+        with self.assertRaisesRegex(RejectedRequest, "must contain a JSON value"):
+            render(42, work_request(), composition, catalog(), PROFILE)
+
     def test_invalid_hcl_attribute_names_are_rejected_before_publication(self):
         schemas = catalog()
         name = 'invalid\n}\nresource "unexpected" "value" {'
@@ -610,6 +629,248 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(result.modules["modules/group"].variables["name"].required)
         self.assertEqual(len(result.modules["modules/group"].variables["name"].validations), 1)
         self.assertEqual(result.modules["modules/group"].outputs, ["id"])
+
+
+    def test_full_catalog_can_exceed_one_model_prompt_without_losing_modules(self):
+        github = Mock()
+        files = {}
+        for index in range(22):
+            path = f"modules/module-{index}"
+            files[f"{path}/main.tf"] = 'variable "name" { type = string }\noutput "id" { value = "fixture" }'
+            files[f"{path}/README.md"] = "Module documentation. " * 400
+        github.archive.return_value = self.archive(files)
+        result = build_catalog(github, COMMIT, ("modules/*",))
+        self.assertEqual(len(result.modules), 22)
+        self.assertGreater(len(result.model_dump_json()), MAX_INPUT_CHARACTERS)
+        for module in result.modules.values():
+            self.assertTrue(module.variables["name"].required)
+            self.assertEqual(module.outputs, ["id"])
+
+
+class PlannerTests(unittest.TestCase):
+    """Keep full contracts while bounding discovery and composition requests."""
+
+    def setUp(self):
+        self.http = Mock()
+        self.credential = Mock()
+        self.credential.get_token.return_value.token = "test-only-model-token"
+        self.planner = Planner(self.http, self.credential, settings())
+
+    @staticmethod
+    def answer(value, usage=None):
+        body = {
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": json.dumps(value)}],
+            }],
+        }
+        if usage is not None:
+            body["usage"] = usage
+        return response(body)
+
+    @staticmethod
+    def large_catalog():
+        result = catalog()
+        for index in range(8):
+            path = f"modules/other-{index}"
+            result.modules[path] = Module(
+                path=path, description="Another approved resource module.",
+                variables={
+                    "settings": Variable(
+                        required=False, type="map(string)",
+                        description="Complete variable contract. " * 1200,
+                        default={"mode": "fixture"},
+                        validations=[{"condition": "length(var.settings) > 0", "error_message": "Required"}],
+                    ),
+                },
+                outputs=["id"],
+            )
+        return result
+
+    def test_small_catalog_needs_one_call_and_keeps_complete_metadata(self):
+        approved = catalog()
+        self.http.request.return_value = self.answer(plan().model_dump())
+        self.assertEqual(self.planner.compose(work_request(), approved, PROFILE), plan())
+        self.http.request.assert_called_once()
+        sent = self.http.request.call_args.kwargs["json"]
+        self.assertFalse(sent["store"])
+        self.assertEqual(json.loads(sent["input"])["catalog"], approved.model_dump())
+
+    def test_readme_compaction_keeps_all_contracts_without_extra_inference(self):
+        approved = catalog()
+        for index in range(22):
+            path = f"modules/documented-{index}"
+            approved.modules[path] = approved.modules["modules/group"].model_copy(update={
+                "path": path, "description": "Documentation. " * 550,
+            })
+        before = approved.model_dump_json()
+        self.assertGreater(len(before), MAX_INPUT_CHARACTERS)
+        self.http.request.return_value = self.answer(plan().model_dump())
+        self.planner.compose(work_request(), approved, PROFILE)
+        self.http.request.assert_called_once()
+        sent = self.http.request.call_args.kwargs["json"]["input"]
+        self.assertLessEqual(len(sent), MAX_INPUT_CHARACTERS)
+        modules = json.loads(sent)["catalog"]["modules"]
+        self.assertEqual(set(modules), set(approved.modules))
+        for path, module in approved.modules.items():
+            self.assertEqual(modules[path]["variables"], module.model_dump()["variables"])
+            self.assertEqual(modules[path]["outputs"], module.outputs)
+        self.assertEqual(approved.model_dump_json(), before)
+
+    def test_large_contract_catalog_selects_candidates_from_the_complete_index(self):
+        approved = self.large_catalog()
+        self.assertGreater(len(approved.model_dump_json()), MAX_INPUT_CHARACTERS)
+        self.http.request.side_effect = [
+            self.answer({"module_paths": ["modules/group"]}),
+            self.answer(plan().model_dump()),
+        ]
+        self.assertEqual(self.planner.compose(work_request(), approved, PROFILE), plan())
+        discovery, composition = [
+            call.kwargs["json"] for call in self.http.request.call_args_list
+        ]
+        for sent in (discovery, composition):
+            self.assertLessEqual(len(sent["input"]), MAX_INPUT_CHARACTERS)
+        index = json.loads(discovery["input"])["catalog_index"]["modules"]
+        self.assertEqual(set(index), set(approved.modules))
+        for path, module in approved.modules.items():
+            self.assertEqual(index[path]["inputs"], sorted(module.variables))
+            self.assertEqual(index[path]["outputs"], module.outputs)
+        context = json.loads(composition["input"])
+        self.assertEqual(set(context["catalog"]["modules"]), {"modules/group"})
+        self.assertEqual(context["catalog"]["modules"]["modules/group"], approved.modules["modules/group"].model_dump())
+        self.assertEqual(set(context["catalog_index"]["modules"]), set(approved.modules))
+
+    def test_explicit_required_paths_are_kept_even_if_discovery_omits_them(self):
+        approved = self.large_catalog()
+        self.http.request.side_effect = [
+            self.answer({"module_paths": ["modules/group"]}),
+            self.answer(plan().model_dump()),
+        ]
+        self.planner.compose(
+            work_request(required_module_paths=["modules/other-0"]), approved, PROFILE,
+        )
+        context = json.loads(self.http.request.call_args.kwargs["json"]["input"])
+        self.assertEqual(set(context["catalog"]["modules"]), {"modules/group", "modules/other-0"})
+        self.assertEqual(
+            context["catalog"]["modules"]["modules/other-0"]["variables"],
+            approved.modules["modules/other-0"].model_dump()["variables"],
+        )
+
+    def test_unapproved_or_duplicate_discovery_paths_retry_before_composition(self):
+        for paths in (["modules/unapproved"], ["modules/group", "modules/group"]):
+            with self.subTest(paths=paths):
+                self.http.reset_mock()
+                self.http.request.return_value = self.answer({"module_paths": paths})
+                with self.assertRaises(IntegrationError) as raised:
+                    self.planner.compose(work_request(), self.large_catalog(), PROFILE)
+                self.assertTrue(raised.exception.retryable)
+                self.http.request.assert_called_once()
+
+    def test_empty_discovery_requests_clarification_not_false_unavailability(self):
+        self.http.request.return_value = self.answer({"module_paths": []})
+        with self.assertRaises(RejectedRequest) as raised:
+            self.planner.compose(work_request(), self.large_catalog(), PROFILE)
+        self.assertEqual(raised.exception.status, "Needs information")
+        self.http.request.assert_called_once()
+
+    def test_composition_cannot_guess_an_unprovided_approved_interface(self):
+        self.http.request.side_effect = [
+            self.answer({"module_paths": ["modules/group"]}),
+            self.answer(plan(modules=[
+                ModuleSelection(name="other", module_path="modules/other-0", inputs=[]),
+            ]).model_dump()),
+        ]
+        with self.assertRaises(IntegrationError) as raised:
+            self.planner.compose(work_request(), self.large_catalog(), PROFILE)
+        self.assertTrue(raised.exception.retryable)
+        self.assertIn("interface was not provided", str(raised.exception))
+
+    def test_candidate_omission_cannot_be_reported_as_a_missing_module(self):
+        self.http.request.side_effect = [
+            self.answer({"module_paths": ["modules/group"]}),
+            self.answer(plan(
+                modules=[], coverage=[], unavailable_capabilities=["resource-group"],
+            ).model_dump()),
+        ]
+        with self.assertRaises(RejectedRequest) as raised:
+            self.planner.compose(work_request(), self.large_catalog(), PROFILE)
+        self.assertEqual(raised.exception.status, "Needs information")
+        self.assertIn("Other approved modules may be available", str(raised.exception))
+
+    def test_oversized_selected_contracts_stop_before_composition_without_truncation(self):
+        approved = self.large_catalog()
+        self.http.request.return_value = self.answer({"module_paths": list(approved.modules)})
+        with self.assertRaises(RejectedRequest) as raised:
+            self.planner.compose(work_request(), approved, PROFILE)
+        self.assertEqual(raised.exception.status, "Needs information")
+        self.assertIn("complete module interfaces", str(raised.exception))
+        self.http.request.assert_called_once()
+
+    def test_updates_need_only_authorized_existing_interfaces_without_discovery(self):
+        approved = self.large_catalog()
+        existing = {"group": {"module_path": "modules/group", "inputs": {"name": {"expression": '"demo"'}}}}
+        self.http.request.return_value = self.answer(plan().model_dump())
+        self.planner.compose(
+            work_request(operation="update", target_modules=["group"]),
+            approved, PROFILE, existing,
+        )
+        self.http.request.assert_called_once()
+        sent = json.loads(self.http.request.call_args.kwargs["json"]["input"])
+        self.assertEqual(set(sent["catalog"]["modules"]), {"modules/group"})
+        self.assertEqual(sent["existing_modules"], existing)
+
+    def test_usage_checkpoint_accumulates_tokens_across_discovery_and_composition(self):
+        approved = self.large_catalog()
+        snapshots: list[dict[str, int]] = []
+        self.http.request.side_effect = [
+            self.answer(
+                {"module_paths": ["modules/group"]},
+                usage={
+                    "input_tokens": 120,
+                    "output_tokens": 30,
+                    "total_tokens": 150,
+                    "input_tokens_details": {"cached_tokens": 40},
+                },
+            ),
+            self.answer(
+                plan().model_dump(),
+                usage={"input_tokens": 80, "output_tokens": 20, "total_tokens": 100},
+            ),
+        ]
+        self.planner.compose(
+            work_request(),
+            approved,
+            PROFILE,
+            usage_checkpoint=lambda values: snapshots.append(values),
+        )
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(snapshots[0]["FoundryCalls"], 1)
+        self.assertEqual(snapshots[1]["FoundryCalls"], 2)
+        self.assertEqual(snapshots[1]["FoundryUsageSamples"], 2)
+        self.assertEqual(snapshots[1]["FoundryInputTokens"], 200)
+        self.assertEqual(snapshots[1]["FoundryOutputTokens"], 50)
+        self.assertEqual(snapshots[1]["FoundryTotalTokens"], 250)
+        self.assertEqual(snapshots[1]["FoundryCachedInputTokens"], 40)
+
+    def test_usage_checkpoint_handles_missing_usage_without_failing(self):
+        snapshots: list[dict[str, int]] = []
+        self.http.request.return_value = self.answer(plan().model_dump())
+        self.planner.compose(
+            work_request(),
+            catalog(),
+            PROFILE,
+            usage_checkpoint=lambda values: snapshots.append(values),
+        )
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0], {
+            "FoundryCalls": 1,
+            "FoundryUsageSamples": 0,
+            "FoundryInputTokens": 0,
+            "FoundryOutputTokens": 0,
+            "FoundryTotalTokens": 0,
+            "FoundryCachedInputTokens": 0,
+        })
 
 
 class ModuleSelectorTests(unittest.TestCase):

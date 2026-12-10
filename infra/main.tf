@@ -34,6 +34,8 @@ resource "random_string" "suffix" {
   special = false
 }
 
+resource "random_uuid" "run_usage_workbook" {}
+
 locals {
   name = "${var.name_prefix}-${var.environment}-${random_string.suffix.result}"
   tags = merge(var.tags, {
@@ -239,4 +241,85 @@ resource "azurerm_application_insights" "agent" {
   workspace_id        = azurerm_log_analytics_workspace.agent.id
   application_type    = "web"
   tags                = local.tags
+}
+
+resource "azurerm_application_insights_workbook" "run_usage" {
+  count               = var.enable_run_usage_workbook ? 1 : 0
+  name                = random_uuid.run_usage_workbook.result
+  resource_group_name = azurerm_resource_group.agent.name
+  location            = var.location
+  display_name        = "Terraform Agent Run Usage"
+  source_id           = lower(azurerm_application_insights.agent.id)
+  category            = "workbook"
+  description         = "Per-run Foundry token usage and function outcomes."
+  tags                = local.tags
+  data_json = jsonencode({
+    version = "Notebook/1.0"
+    items = [
+      {
+        type = 3
+        name = "token-usage-by-run"
+        content = {
+          version      = "KqlItem/1.0"
+          queryType    = 0
+          resourceType = "microsoft.insights/components"
+          title        = "Foundry token usage by run"
+          query        = <<-QUERY
+            traces
+            | where message startswith "Foundry usage task="
+            | parse message with "Foundry usage task=" task_id:int " fingerprint=" fingerprint " calls=" calls:int " usage_samples=" usage_samples:int " input_tokens=" input_tokens:int " output_tokens=" output_tokens:int " total_tokens=" total_tokens:int " cached_input_tokens=" cached_input_tokens:int " cache_hit=" cache_hit
+            | project TimeGenerated = timestamp, task_id, fingerprint, calls, usage_samples, input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_hit
+            | order by TimeGenerated desc
+          QUERY
+          size         = 0
+          timeContext = {
+            durationMs = 604800000
+          }
+        }
+      },
+      {
+        type = 3
+        name = "token-summary"
+        content = {
+          version      = "KqlItem/1.0"
+          queryType    = 0
+          resourceType = "microsoft.insights/components"
+          title        = "Token totals by hour"
+          query        = <<-QUERY
+            traces
+            | where message startswith "Foundry usage task="
+            | parse message with * " input_tokens=" input_tokens:int " output_tokens=" output_tokens:int " total_tokens=" total_tokens:int " cached_input_tokens=" cached_input_tokens:int *
+            | summarize runs = count(), input_tokens = sum(input_tokens), output_tokens = sum(output_tokens), total_tokens = sum(total_tokens), cached_input_tokens = sum(cached_input_tokens) by bin(timestamp, 1h)
+            | project TimeGenerated = timestamp, runs, input_tokens, output_tokens, total_tokens, cached_input_tokens
+            | order by TimeGenerated desc
+          QUERY
+          size         = 0
+          timeContext = {
+            durationMs = 604800000
+          }
+          visualization = "timechart"
+        }
+      },
+      {
+        type = 3
+        name = "function-outcomes"
+        content = {
+          version      = "KqlItem/1.0"
+          queryType    = 0
+          resourceType = "microsoft.insights/components"
+          title        = "Function outcomes by operation"
+          query        = <<-QUERY
+            requests
+            | where name in ("GenerateTerraform", "PollBoards", "ReportFailedRequest")
+            | summarize runs = count(), failures = countif(success == false), p95_duration = percentile(duration, 95) by name
+            | order by name asc
+          QUERY
+          size         = 0
+          timeContext = {
+            durationMs = 604800000
+          }
+        }
+      }
+    ]
+  })
 }

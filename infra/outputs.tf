@@ -22,6 +22,16 @@ output "application_insights_name" {
   value = azurerm_application_insights.agent.name
 }
 
+output "run_usage_workbook_id" {
+  description = "Application Insights workbook ID for run/token dashboards; null when disabled."
+  value       = var.enable_run_usage_workbook ? azurerm_application_insights_workbook.run_usage[0].id : null
+}
+
+output "run_usage_workbook_name" {
+  description = "Workbook resource name (GUID) for run/token dashboards; null when disabled."
+  value       = var.enable_run_usage_workbook ? azurerm_application_insights_workbook.run_usage[0].name : null
+}
+
 output "deployed_package_hash" {
   description = "Requested source hash when publishing is enabled; null during bootstrap. This is not a runtime health check."
   value       = var.function_bootstrap_only ? null : local.package_hash

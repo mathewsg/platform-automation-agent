@@ -186,6 +186,14 @@ class Agent:
                 "Cannot proceed; no branch or PR was created."
             )
         profile = self.settings.profiles[request.deployment_profile]
+        self.storage.checkpoint(claim, {
+            "FoundryCalls": 0,
+            "FoundryUsageSamples": 0,
+            "FoundryInputTokens": 0,
+            "FoundryOutputTokens": 0,
+            "FoundryTotalTokens": 0,
+            "FoundryCachedInputTokens": 0,
+        })
         # Snapshot-keyed plans keep retry output stable even if the model varies.
         plan_key = (
             f"v3/requests/{self.storage.partition}/{message.task_id}/"
@@ -199,7 +207,26 @@ class Agent:
                 raise IntegrationError("Persisted module composition is invalid.") from error
         else:
             context = workspace.context(request.target_modules, catalog) if workspace else None
-            plan = self.planner.compose(request, catalog, profile, context)
+            plan = self.planner.compose(
+                request,
+                catalog,
+                profile,
+                context,
+                usage_checkpoint=lambda values: self.storage.checkpoint(claim, values),
+            )
+        LOG.info(
+            "Foundry usage task=%s fingerprint=%s calls=%s usage_samples=%s input_tokens=%s "
+            "output_tokens=%s total_tokens=%s cached_input_tokens=%s cache_hit=%s",
+            message.task_id,
+            message.fingerprint[:12],
+            claim.record.get("FoundryCalls", 0),
+            claim.record.get("FoundryUsageSamples", 0),
+            claim.record.get("FoundryInputTokens", 0),
+            claim.record.get("FoundryOutputTokens", 0),
+            claim.record.get("FoundryTotalTokens", 0),
+            claim.record.get("FoundryCachedInputTokens", 0),
+            cached is not None,
+        )
         files = render(message.task_id, request, plan, catalog, profile, workspace)
         if cached is None:
             self.storage.write_blob(plan_key, plan.model_dump_json().encode())

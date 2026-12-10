@@ -124,34 +124,52 @@ The AzureRM 4.81 ZIP helper authenticates to SCM/Kudu using publishing credentia
 
 Only use Basic publishing when organizational policy permits it. FTP publishing remains disabled. If Basic auth must remain disabled, use an Entra-based publishing design instead; repeatedly retrying this ZIP helper or changing the runtime PATs will not fix authentication.
 
-For an **existing running app whose creation failed only during its first ZIP upload**, first confirm the site still exists and review whether Terraform marked it tainted. Do not blindly apply a replacement. For the previously unrevisioned ZIP path, the following Terraform-only recovery preserves the app:
+For an **existing running app whose creation failed only during its first ZIP upload**, first confirm the site still exists and review whether Terraform marked it tainted. Do not blindly apply a replacement. This can happen when a fresh environment reuses `function_bootstrap_only = false` from an older deployment: the inline ZIP upload fails before the dependent SCM policy can be enabled. Use the following Terraform-only recovery without recreating the app. Commands in this section run from the repository root.
 
 1. If it is tainted, and you have verified that the infrastructure was created successfully, clear **only that taint**:
 
    ```powershell
-   terraform untaint 'azurerm_linux_function_app.agent'
+   terraform -chdir=infra untaint 'azurerm_linux_function_app.agent'
    ```
 
    This changes Terraform's local bookkeeping, not Azure. Do not do it for an app whose infrastructure creation genuinely failed.
 
-2. Keep publication enabled for this existing ZIP-tracked site and retain its old filename while applying authentication:
+2. Keep publication enabled for this existing ZIP-tracked site and retain the **exact failed ZIP filename** while applying authentication. If the failed path ends in `-r1.zip`, keep revision **1**, not zero:
 
    ```powershell
-   terraform apply '-var-file=terraform.tfvars' '-var=function_bootstrap_only=false' '-var=deployment_revision=0' '-target=azapi_update_resource.scm_publishing_auth'
+   terraform -chdir=infra plan '-var-file=terraform.tfvars' '-var=function_bootstrap_only=false' '-var=deployment_revision=1' '-target=azapi_update_resource.scm_publishing_auth'
+   terraform -chdir=infra apply '-var-file=terraform.tfvars' '-var=function_bootstrap_only=false' '-var=deployment_revision=1' '-target=azapi_update_resource.scm_publishing_auth'
    ```
 
-   Revision zero is for an old state path such as `agent-<source-hash>.zip`. The source hash must still match that failed upload; otherwise stop for a revised recovery sequence. This targeted apply may update the existing Function's publishing settings before managing the SCM policy, but must not replace the site. Review the plan before accepting it.
+   For another revisioned failure, substitute its recorded revision. Use revision **0 only for a legacy unrevisioned** path such as `agent-<source-hash>.zip`. The application source hash must also still match the failed upload; do not edit the application or increment the revision before this authentication repair succeeds. If the hash differs, stop for a revised recovery sequence. This one-off targeted apply may update the existing Function's publishing settings before managing the SCM policy, but must not replace the site or retry a changed ZIP. Review the plan before accepting it.
 
-3. Confirm SCM publishing reports `allow = true`. Then keep `function_bootstrap_only = false` and set `deployment_revision = 1` in tfvars (or increment the current revision for a later retry). Generate a fresh full plan:
+3. Confirm SCM publishing reports `allow = true`. Then keep `function_bootstrap_only = false` and increment `deployment_revision` in your tfvars: **1 to 2** for the example above, or **0 to 1** for a legacy unrevisioned failure. Generate a fresh full plan:
 
    ```powershell
-   terraform plan '-var-file=terraform.tfvars'
-   terraform apply '-var-file=terraform.tfvars'
+   terraform -chdir=infra plan '-var-file=terraform.tfvars'
+   terraform -chdir=infra apply '-var-file=terraform.tfvars'
    ```
 
-   The new `-r1.zip` filename forces the failed upload to be retried rather than assuming that a ZIP path recorded during failed creation means code was published. Do not reuse an old saved plan.
+   The new ZIP filename forces the failed upload to be retried rather than assuming that a ZIP path recorded during failed creation means code was published. Do not reuse an old saved plan.
 
-The current local tfvars is prepared for this existing-site recovery (`false`, revision `1`); the example tfvars defaults to fresh-site bootstrap (`true`). Leave bootstrap false after publication: the provider's optional/computed ZIP field is not an undeploy switch, and this mode is intended only for first creation. The hash output identifies requested source only, not deployment completion or runtime health.
+The [example tfvars](infra/terraform.tfvars.example) defaults to fresh-site bootstrap (`true`). Each **new environment** needs that first infrastructure-only apply before switching to false. Leave bootstrap false after publication: the provider's optional/computed ZIP field is not an undeploy switch, and this mode is intended only for first creation. The hash output identifies requested source only, not deployment completion or runtime health.
+
+## Recover from a missing TLS CA certificate bundle
+
+`OSError: Could not find a suitable TLS CA certificate bundle` naming `.python_packages/lib/site-packages/certifi/cacert.pem` means Python cannot access its local CA file. This happens before remote authentication; changing PATs or RBAC does not repair it. Both GitHub calls and Azure SDK calls use Requests, so a failed state-cleanup call can repeat the original failure.
+
+The [Linux Function settings](infra/function.tf) set `REQUESTS_CA_BUNDLE` and `SSL_CERT_FILE` to `/etc/ssl/certs/ca-certificates.crt`, the system-managed CA bundle outside the deployed application packages. Certificate and hostname verification remain enabled. The Requests setting covers application HTTP calls and Azure SDK transports; the SSL setting keeps Python's default SSL contexts on the same trust store.
+
+For an existing deployment, keep `function_bootstrap_only = false` and apply the configuration from the repository root:
+
+```powershell
+terraform -chdir=infra plan '-var-file=terraform.tfvars'
+terraform -chdir=infra apply '-var-file=terraform.tfvars'
+```
+
+Review the plan for an in-place Function app-settings update, not resource replacement. Updating app settings restarts the Function App.
+
+If the failure persists, confirm the system CA file is readable **in the Function runtime**, not just the separate SCM container. If application dependencies are also missing, increment `deployment_revision` in your tfvars, then review and apply a fresh full plan to force ZIP publication and a new remote build. Do not edit installed dependencies in place, disable TLS verification, or delete Terraform state. Microsoft has [documented this missing-certifi symptom with intermittent Linux Function package-mount failures](https://learn.microsoft.com/en-us/answers/questions/1192437/azure-function-error-could-not-find-a-suitable-tls); recurring missing content needs deployment/platform investigation rather than assuming an authentication problem.
 
 ## Create and rotate the GitHub token
 
@@ -283,6 +301,10 @@ The wildcard discovers only immediate children of `modules` with their own `.tf`
 
 On first use of a resolved catalog, the reader App downloads that pinned repository snapshot. The agent parses each selected module's Terraform definitions for inputs, defaults, constraints, outputs, and provider requirements; bounded README excerpts provide discovery context. The catalog contains concrete module paths, never wildcard source URLs.
 
+The cached catalog retains **all approved module interfaces**; it is not limited to one model prompt. Each inference has a 160,000-character application JSON-input budget, separate from Foundry's model/token quota. The planner reduces optional README excerpts first, without dropping modules, inputs, defaults, validations, or outputs. If the complete create-request context still exceeds the budget, an extra structured inference selects candidates from an index containing every approved path, input/output names, and bounded descriptions. Composition then receives their complete interfaces plus the full discovery index. Explicit `required_module_paths` are always included. Updates use the named existing modules' interfaces directly, without discovery.
+
+An unselected candidate is not evidence that a module is missing: uncertain coverage requires clarification. If the necessary complete interfaces still cannot fit, processing stops and asks for smaller tasks; it never silently drops required infrastructure or truncates contracts to fit. No new Azure search/indexing service is required. Existing compositions remain snapshot-cached, so successful retries need no additional inference.
+
 The source restriction applies only to module calls in the generated code. Dependencies declared inside approved platform modules may use local paths, other Git repositories, or Terraform Registry modules such as `Azure/avm-utl-interfaces/azure`. The agent does not traverse, validate, rewrite, or pin those dependencies; their review and validation belong to platform-module maintainers and GitHub workflows. Indexing parses text only; it does not execute Terraform or module scripts.
 
 The catalog is cached immutably in Blob Storage using the resolved commit and configured selectors as its key; cached module paths are checked against that selector scope. Updating `module_branch`, an explicit `module_commit`, or `module_directories` in tfvars requires apply and changes selection policy. New branch commits are selected by subsequent new request fingerprints without another Terraform deployment. Inaccessible repositories/branches, unmatched selectors, and incorrectly configured catalog paths are configuration/access failures, not claims that a workload module is missing.
@@ -301,6 +323,8 @@ The catalog is cached immutably in Blob Storage using the resolved commit and co
 - `PR created` means publication succeeded, **not** that validation passed. The app does not wait for or poll GitHub checks.
 
 Monitor the three Functions (`PollBoards`, `GenerateTerraform`, `ReportFailedRequest`) in Application Insights. Logs contain task IDs and request fingerprints rather than generated code or credentials. Destination repositories remain responsible for private-module authentication, source-policy checks, Terraform validation/plan, and review.
+
+Each generation run now logs a single structured trace line with Foundry usage totals (`calls`, `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`) keyed by task and request fingerprint. Terraform deploys an Application Insights workbook by default (`enable_run_usage_workbook = true`) so operators can review per-run token usage and hourly totals. The outputs `run_usage_workbook_id` and `run_usage_workbook_name` identify that workbook; set `enable_run_usage_workbook = false` to skip it.
 
 ### Foundry rate limits (HTTP 429)
 

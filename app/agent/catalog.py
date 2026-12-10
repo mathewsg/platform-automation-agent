@@ -241,7 +241,4 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
             outputs=sorted(outputs),
             provider_requirements=providers,
         )
-    catalog = Catalog(commit=commit, modules=modules)
-    if len(catalog.model_dump_json()) > 160000:
-        raise IntegrationError("Approved catalog exceeds the model-context limit. Narrow module_directories.")
-    return catalog
+    return Catalog(commit=commit, modules=modules)

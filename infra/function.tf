@@ -71,6 +71,8 @@ resource "azurerm_linux_function_app" "agent" {
     FUNCTIONS_WORKER_RUNTIME       = "python"
     SCM_DO_BUILD_DURING_DEPLOYMENT = "true"
     ENABLE_ORYX_BUILD              = "true"
+    REQUESTS_CA_BUNDLE             = "/etc/ssl/certs/ca-certificates.crt"
+    SSL_CERT_FILE                  = "/etc/ssl/certs/ca-certificates.crt"
     AZURE_CLIENT_ID                = azurerm_user_assigned_identity.agent.client_id
     POLL_SCHEDULE                  = var.poll_schedule
     ADO_ORGANIZATION_URL           = trimsuffix(var.azure_devops_organization_url, "/")
