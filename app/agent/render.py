@@ -10,6 +10,7 @@ import ast
 import json
 import hashlib
 import math
+import re
 from collections.abc import Iterable
 from itertools import chain, groupby
 from typing import Any
@@ -26,6 +27,8 @@ HCL_ESCAPES = {
     ord("\\"): "\\\\", ord('"'): '\\"',
     ord("\n"): "\\n", ord("\r"): "\\r", ord("\t"): "\\t",
 }
+SNAKE_CASE_INSTANCE = re.compile(r"^[a-z][a-z0-9_]{0,127}$")
+REFERENCE_URI = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://\S+$")
 
 
 def _identifier(value: str) -> bool:
@@ -89,6 +92,15 @@ def _decode_assignment(value_json: str, key: str) -> Any:
         return literal
 
 
+def _variable_description(module_name: str, argument: str, description: str, sensitive: bool) -> str:
+    detail = " ".join(description.split())
+    prefix = f"Input {argument} for module {module_name}."
+    text = f"{prefix} {detail}" if detail else prefix
+    if sensitive:
+        text += " Treat this value as sensitive."
+    return text
+
+
 def check_root_module_paths(paths: Iterable[str]) -> None:
     if NAMING_MODULE_PATH in paths:
         raise RejectedRequest(
@@ -130,6 +142,14 @@ def render(
     selected = {module.name: module for module in plan.modules}
     if not selected or len(selected) != len(plan.modules):
         raise RejectedRequest("The module composition is empty or has duplicate names.", "Needs information")
+    if request.operation == "create":
+        invalid = sorted(name for name in selected if not SNAKE_CASE_INSTANCE.fullmatch(name))
+        if invalid:
+            raise RejectedRequest(
+                "For create operations, module instance names must be lowercase snake_case "
+                "(letters, digits, underscores).",
+                "Needs information",
+            )
     coverage = {item.capability: item.module_names for item in plan.coverage}
     if len(coverage) != len(plan.coverage) or set(coverage) != set(request.capabilities):
         raise RejectedRequest("The composition does not account for every requested capability.", "Needs information")
@@ -246,8 +266,15 @@ def render(
                 "number" if isinstance(node, (int, float)) else
                 "string" if isinstance(node, str) else "any"
             )
-            sensitive = catalog.modules[selected[owner].module_path].variables[argument].sensitive
-            declaration = {"type": kind, **({"sensitive": "true"} if sensitive else {})}
+            variable_schema = catalog.modules[selected[owner].module_path].variables[argument]
+            sensitive = variable_schema.sensitive
+            declaration = {
+                "description": _quoted(
+                    _variable_description(names[owner], argument, variable_schema.description, sensitive)
+                ),
+                "type": kind,
+                **({"sensitive": "true"} if sensitive else {}),
+            }
             declarations[name] = f'variable "{name}" {{\n{_attributes(declaration, 2)}\n}}'
             variable_values[name] = value(node, owner, indent=0)
             return f"var.{name}"
@@ -279,6 +306,16 @@ def render(
         arguments: dict[str, Any] = {}
         for key, assignment in assignments.items():
             decoded = _decode_assignment(assignment.value_json, key)
+            if (
+                schema.variables[key].sensitive
+                and isinstance(decoded, str)
+                and not REFERENCE_URI.fullmatch(decoded)
+            ):
+                raise RejectedRequest(
+                    f"Sensitive input {key} must use a reference string (for example a URI) "
+                    "or a module output reference, not a literal secret value.",
+                    "Needs information",
+                )
             if key == "tags" and isinstance(decoded, dict) and any(
                 tag in profile.tags and isinstance(child, dict) and "$remove" in child
                 for tag, child in decoded.items()
@@ -326,7 +363,11 @@ def render(
         remaining -= ready
     if workspace is not None:
         return workspace.apply(modules, declarations, variable_values)
-    declarations["subscription_id"] = 'variable "subscription_id" {\n  type = string\n}'
+    declarations["subscription_id"] = (
+        'variable "subscription_id" {\n'
+        '  description = "Azure subscription ID from the administrator deployment profile."\n'
+        "  type        = string\n}"
+    )
     variable_values["subscription_id"] = _quoted(profile.subscription_id)
     # This fixed root shape offers no resource, data, or provisioner entry point.
     blocks = [

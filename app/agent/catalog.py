@@ -25,6 +25,7 @@ from .github import GitHub
 from .models import StrictModel
 
 DISCOVERY_EXCLUDED_DIRECTORIES = {"example", "examples", "test", "tests"}
+DISCOVERY_EXCLUDED_README_FILES = {"header.md", "footer.md", "_header.md", "_footer.md"}
 
 
 # Types and validation expressions are retained as metadata, not evaluated here.
@@ -56,6 +57,27 @@ def module_source(path: str, commit: str) -> str:
     """Construct a pinned source without accepting a model-supplied repository."""
     directory = "" if path == "." else f"//{path}"
     return f"git::https://github.com/{MODULE_REPOSITORY}.git{directory}?ref={commit}"
+
+
+def _excluded_path_component(component: str) -> bool:
+    return component.startswith(".") or component.casefold() in DISCOVERY_EXCLUDED_DIRECTORIES
+
+
+def _excluded_directory(path: str) -> bool:
+    if path == ".":
+        return False
+    return any(_excluded_path_component(part) for part in PurePosixPath(path).parts)
+
+
+def _indexed_file(path: str) -> bool:
+    parts = PurePosixPath(path).parts
+    if not parts or any(_excluded_path_component(part) for part in parts[:-1]):
+        return False
+    name = parts[-1]
+    lower = name.casefold()
+    if lower in DISCOVERY_EXCLUDED_README_FILES:
+        return False
+    return lower.endswith((".tf", ".tf.json")) or lower == "readme.md"
 
 
 def resolve_module_directories(selectors: tuple[str, ...], available: set[str]) -> tuple[str, ...]:
@@ -107,6 +129,11 @@ def resolve_module_directories(selectors: tuple[str, ...], available: set[str]) 
                     "Use supported relative module paths."
                 )
         else:
+            if _excluded_directory(selector):
+                raise IntegrationError(
+                    f"Approved catalog directory {selector} points to a hidden/test/example path. "
+                    "Use reusable module directories only."
+                )
             if selector not in available:
                 raise IntegrationError(
                     f"Approved catalog directory {selector} has no Terraform definitions at the pinned commit. "
@@ -157,8 +184,7 @@ def build_catalog(github: GitHub, commit: str, directories: tuple[str, ...]) -> 
                 path = parts[1]
                 if path.startswith("/") or ".." in PurePosixPath(path).parts:
                     raise IntegrationError("Module archive contains an unsafe repository path.")
-                selected = path.endswith((".tf", ".tf.json", "README.md", "readme.md"))
-                if not selected:
+                if not _indexed_file(path):
                     continue
                 if member.issym() or member.islnk():
                     raise IntegrationError("Indexed Terraform/documentation files cannot be archive links.")

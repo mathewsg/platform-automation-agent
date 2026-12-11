@@ -298,7 +298,15 @@ class RequestAndRenderingTests(unittest.TestCase):
         self.assertEqual(names, values)
         self.assertEqual(names, references)
         self.assertIn("var.ado_42_group_name", files["main.tf"])
+        self.assertIn("description", files["variables.tf"])
         self.assertNotIn("$module_output", files["terraform.tfvars"])
+
+    def test_create_requires_snake_case_module_instance_names(self):
+        composition = plan()
+        composition.modules[0].name = "Group-Primary"
+        composition.coverage[0].module_names = ["Group-Primary"]
+        with self.assertRaisesRegex(RejectedRequest, "snake_case"):
+            render(42, work_request(), composition, catalog(), PROFILE)
 
     def test_standalone_naming_is_rejected_by_source_path_even_in_an_old_catalog(self):
         schemas = catalog()
@@ -375,6 +383,27 @@ class RequestAndRenderingTests(unittest.TestCase):
         )
         output = hcl_document(render(42, work_request(), composition, schemas, PROFILE))
         self.assertIs(output["module"]["ado_42_group"]["private_endpoints_manage_dns_zone_group"], False)
+
+    def test_sensitive_string_inputs_require_reference_values(self):
+        schemas = catalog()
+        schemas.modules["modules/group"].variables["admin_password"] = Variable(
+            required=True, type="string", description="Admin password", sensitive=True,
+        )
+        composition = plan()
+        composition.modules[0].inputs.append(
+            Assignment(name="admin_password", value_json='"test-only-password-value"')
+        )
+        with self.assertRaisesRegex(RejectedRequest, "Sensitive input admin_password"):
+            render(42, work_request(), composition, schemas, PROFILE)
+
+        composition.modules[0].inputs[-1].value_json = (
+            '"https://kv-example.vault.azure.net/secrets/admin-password/1234567890abcdef"'
+        )
+        output = hcl_document(render(42, work_request(), composition, schemas, PROFILE))
+        self.assertEqual(
+            output["module"]["ado_42_group"]["admin_password"],
+            "https://kv-example.vault.azure.net/secrets/admin-password/1234567890abcdef",
+        )
 
     def test_non_json_expressions_still_require_valid_json_value(self):
         composition = plan()
@@ -605,11 +634,32 @@ class CatalogTests(unittest.TestCase):
                 with self.assertRaisesRegex(IntegrationError, "matched no reusable child"):
                     build_catalog(github, COMMIT, selectors)
 
+    def test_explicit_test_or_hidden_directories_are_rejected(self):
+        github = Mock()
+        github.archive.return_value = self.archive({
+            "modules/group/main.tf": 'variable "name" { type = string }',
+            "modules/tests/main.tf": 'variable "fixture" { type = string }',
+            "modules/.hidden/main.tf": 'variable "fixture" { type = string }',
+        })
+        for selectors in (("modules/tests",), ("modules/.hidden",)):
+            with self.subTest(selectors=selectors):
+                with self.assertRaisesRegex(IntegrationError, "hidden/test/example"):
+                    build_catalog(github, COMMIT, selectors)
+
     def test_bad_directory_is_configuration_error_not_missing_workload_module(self):
         github = Mock()
         github.archive.return_value = self.archive({"README.md": "test fixture"})
         with self.assertRaisesRegex(IntegrationError, "catalog configuration error"):
             build_catalog(github, COMMIT, ("modules/group",))
+
+    def test_root_directory_selector_remains_supported(self):
+        github = Mock()
+        github.archive.return_value = self.archive({
+            "main.tf": 'variable "name" { type = string }',
+            "README.md": "Root module docs",
+        })
+        result = build_catalog(github, COMMIT, (".",))
+        self.assertEqual(list(result.modules), ["."])
 
     def test_native_terraform_json_module_schema_is_indexed(self):
         github = Mock()

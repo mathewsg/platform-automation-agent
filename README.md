@@ -280,7 +280,7 @@ Input-only updates retain the selected modules' existing full commit SHA instead
 
 Ambiguous changes, missing targets, computed object values that cannot be merged safely, JSON Terraform, module additions/deletions/source upgrades, and resource/provider/backend edits require clarification rather than an unrestricted rewrite. Use creation for a new standalone stack. Every supported update still goes to a separate branch/PR; concurrent human changes stop publication.
 
-Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags/location/subscription cannot be overridden by the request. The runtime does not run HCL linting or Terraform commands.
+Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags/location/subscription cannot be overridden by the request. For create operations, module instance names must be lowercase `snake_case`; generated variable declarations include descriptions, and sensitive string inputs must be reference-style values (for example secret URIs) rather than literal secrets. The runtime does not run HCL linting or Terraform commands.
 
 ## Module indexing
 
@@ -295,7 +295,7 @@ For each new create-request fingerprint, the reader App resolves the latest bran
 
 **Branch tracking automatically trusts newly merged commits.** Protect/review changes to the module repository's `main` branch. A new or edited creation request selects the latest head; requeueing unchanged text retains its existing pin. Input updates keep their selected modules' existing pin.
 
-The wildcard discovers only immediate children of `modules` with their own `.tf` or `.tf.json` files at that resolved SHA. It does not recursively discover deeper modules. Automatic discovery excludes any path component named `example`, `examples`, `test`, or `tests` (case-insensitive), plus hidden components. Exact directory entries still work and can be mixed with wildcards; overlapping matches are deduplicated. Recursive/embedded wildcards are not supported, and every selector must match at least one module or catalog creation fails explicitly.
+The wildcard discovers only immediate children of `modules` with their own `.tf` or `.tf.json` files at that resolved SHA. It does not recursively discover deeper modules. Automatic discovery excludes any path component named `example`, `examples`, `test`, or `tests` (case-insensitive), plus hidden components. Exact directory entries can still be mixed with wildcards, but exact selectors targeting hidden/test/example paths are rejected. Indexing also ignores auxiliary README fragments (`header.md`, `footer.md`, `_header.md`, `_footer.md`) and other non-interface files. Overlapping matches are deduplicated. Recursive/embedded wildcards are not supported, and every selector must match at least one module or catalog creation fails explicitly.
 
 `modules/naming` is excluded from discovery and cannot be selected explicitly or called separately in generated code, including cached compositions. Azure resource modules handle naming internally; their declared naming inputs and internal dependencies remain supported. Other module paths are unaffected.
 
