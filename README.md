@@ -226,6 +226,7 @@ Create a Task (or the configured work-item type). Its description must contain a
   "base_branch": "main",
   "operation": "create",
   "deployment_profile": "dev",
+  "location": "swedencentral",
   "capabilities": ["describe-each-required-capability"],
   "requirements": "Describe the complete infrastructure request and supply required naming, sizes, CIDRs, and other configuration.",
   "required_module_paths": []
@@ -239,7 +240,8 @@ The Azure DevOps rich-text editor can store indentation as HTML `&nbsp;` entitie
 - `target_repository` must be in the tfvars allowlist and accessible to the publisher installation.
 - `target_directory` is optional and defaults to `"."`, the repository root. Set it in the task's JSON description, for example `"target_directory": "stacks/dev"`, to use another **GitHub-relative path with `/`**. Traversal, hidden paths, symlinks, and submodules remain forbidden. Nested stacks are independent of a root deployment.
 - `operation` defaults to `"create"`. Creation never replaces another task's or hand-written Terraform; use `"update"` for existing code.
-- `deployment_profile` selects administrator-controlled subscription, location, tags, and AzureRM version constraints.
+- `deployment_profile` selects administrator-controlled subscription, tags, and AzureRM version constraints, plus the default location.
+- `location` is optional. When provided, use an Azure location short name (for example `swedencentral`); otherwise the profile default location is used.
 - `capabilities` lists every requested capability. Incomplete or ambiguous module coverage blocks publication.
 - `required_module_paths` is optional. When supplied, unavailable paths block before calling the model. Only catalog-approved module directories are selectable. Do not list `modules/naming`: resource modules use it internally; specify their declared naming inputs instead.
 - Never put credentials or secret values in work-item requests or Terraform inputs; use approved module-supported secret references.
@@ -280,7 +282,7 @@ Input-only updates retain the selected modules' existing full commit SHA instead
 
 Ambiguous changes, missing targets, computed object values that cannot be merged safely, JSON Terraform, module additions/deletions/source upgrades, and resource/provider/backend edits require clarification rather than an unrestricted rewrite. Use creation for a new standalone stack. Every supported update still goes to a separate branch/PR; concurrent human changes stop publication.
 
-Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags/location/subscription cannot be overridden by the request. For create operations, module instance names must be lowercase `snake_case`; generated variable declarations include descriptions, and sensitive string inputs must be reference-style values (for example secret URIs) rather than literal secrets. The runtime does not run HCL linting or Terraform commands.
+Every generated module source points to the approved private repository and the request's full resolved commit SHA, never a floating branch. Dependencies inside those platform modules are not subject to this source restriction. Required profile tags and subscription cannot be overridden by the request. Location defaults to the deployment profile and can be set explicitly per request through `location`. For create operations, module instance names must be lowercase `snake_case`; generated variable declarations include descriptions, and sensitive string inputs must be reference-style values (for example secret URIs) rather than literal secrets. The runtime does not run HCL linting or Terraform commands.
 
 ## Module indexing
 
@@ -301,7 +303,7 @@ The wildcard discovers only immediate children of `modules` with their own `.tf`
 
 On first use of a resolved catalog, the reader App downloads that pinned repository snapshot. The agent parses each selected module's Terraform definitions for inputs, defaults, constraints, outputs, and provider requirements; bounded README excerpts provide discovery context. The catalog contains concrete module paths, never wildcard source URLs.
 
-The cached catalog retains **all approved module interfaces**; it is not limited to one model prompt. Each inference has a 160,000-character application JSON-input budget, separate from Foundry's model/token quota. The planner reduces optional README excerpts first, without dropping modules, inputs, defaults, validations, or outputs. If the complete create-request context still exceeds the budget, an extra structured inference selects candidates from an index containing every approved path, input/output names, and bounded descriptions. Composition then receives their complete interfaces plus the full discovery index. Explicit `required_module_paths` are always included. Updates use the named existing modules' interfaces directly, without discovery.
+The cached catalog retains **all approved module interfaces**; it is not limited to one model prompt. Each inference has a 160,000-character application JSON-input budget, separate from Foundry's model/token quota. The planner reduces optional README excerpts first, without dropping modules, inputs, defaults, validations, or outputs. If the complete create-request context still exceeds the budget, an extra structured inference selects candidates from an index containing every approved path, input/output names, and bounded descriptions. Composition then receives their complete interfaces plus the full discovery index. If composition returns another approved module path from that index, the planner retries once with that complete interface included. Explicit `required_module_paths` are always included. Updates use the named existing modules' interfaces directly, without discovery.
 
 An unselected candidate is not evidence that a module is missing: uncertain coverage requires clarification. If the necessary complete interfaces still cannot fit, processing stops and asks for smaller tasks; it never silently drops required infrastructure or truncates contracts to fit. No new Azure search/indexing service is required. Existing compositions remain snapshot-cached, so successful retries need no additional inference.
 

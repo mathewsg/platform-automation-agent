@@ -56,7 +56,9 @@ Never select modules/naming as a separate root call: the Azure resource modules 
 it internally. Use their declared naming inputs or defaults, without a naming helper.
 Do not fabricate secret values, IDs, CIDRs, sizes, or other required configuration.
 Use clarification when requirements and approved profile/defaults do not supply them.
-location, subscription_id, and required tags are controlled by the deployment profile.
+subscription_id and required tags are controlled by the deployment profile. location
+defaults to the profile location, but request.location may provide an explicit
+task-scoped location that must be honored.
 
 If catalog_index is present, it lists ALL approved modules, while catalog contains
 complete interfaces for request-specific candidates. Select only paths whose full
@@ -162,6 +164,7 @@ class Planner:
             },
             "existing_modules": existing_modules,
         }
+        index: dict[str, Any] | None = None
         encoded = _encode_context(context)
         if len(encoded) > MAX_INPUT_CHARACTERS and request.operation == "create":
             index = {
@@ -217,7 +220,27 @@ class Planner:
             )
         plan, sample = self._complete(INSTRUCTIONS, encoded, GenerationPlan, "module_composition", 12000)
         capture(sample)
-        if any(module.module_path not in paths for module in plan.modules):
+        unknown = {module.module_path for module in plan.modules if module.module_path not in paths}
+        if unknown and request.operation == "create" and unknown <= catalog.modules.keys():
+            paths |= unknown | set(request.required_module_paths)
+            context["catalog"] = {
+                "commit": catalog.commit,
+                "modules": {path: catalog.modules[path].model_dump() for path in sorted(paths)},
+            }
+            if index is not None:
+                context["catalog_index"] = index
+            encoded = _encode_context(context)
+            if len(encoded) > MAX_INPUT_CHARACTERS:
+                raise RejectedRequest(
+                    "The model selected additional approved modules whose complete interfaces "
+                    "cannot fit within the request-scoped model-context limit. "
+                    "Split the request or specify narrower required_module_paths.",
+                    "Needs information",
+                )
+            plan, sample = self._complete(INSTRUCTIONS, encoded, GenerationPlan, "module_composition", 12000)
+            capture(sample)
+            unknown = {module.module_path for module in plan.modules if module.module_path not in paths}
+        if unknown:
             raise IntegrationError(
                 "Foundry selected a module whose complete interface was not provided.", retryable=True,
             )

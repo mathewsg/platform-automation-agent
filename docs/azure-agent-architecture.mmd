@@ -1,0 +1,38 @@
+flowchart LR
+  classDef az fill:#EAF3FF,stroke:#0078D4,color:#0B3A66,stroke-width:1px;
+  classDef ext fill:#F7F7F7,stroke:#666,color:#222,stroke-width:1px;
+
+  ADO["Azure DevOps Board"]:::ext
+  GHMOD["GitHub Modules Repo"]:::ext
+  GHTGT["GitHub Target Repo"]:::ext
+  FOUNDRY["Azure AI Foundry"]:::az
+
+  subgraph AZ["Azure Subscription"]
+    FUNC["Azure Functions App<br/>PollBoards GenerateTerraform ReportFailedRequest"]:::az
+    Q["Queue Storage<br/>terraform-requests and poison"]:::az
+    TBL["Table Storage<br/>AgentRuns"]:::az
+    BLOB["Blob Storage<br/>catalog and plan cache"]:::az
+    KV["Key Vault<br/>PAT secrets"]:::az
+    APPI["Application Insights"]:::az
+    LAW["Log Analytics Workspace"]:::az
+    WB["Workbook Dashboard"]:::az
+    UAI["Managed Identity"]:::az
+  end
+
+  ADO -->|ready task| FUNC
+  FUNC -->|enqueue| Q
+  Q -->|trigger| FUNC
+
+  FUNC --> TBL
+  FUNC --> BLOB
+  FUNC --> KV
+  FUNC --> FOUNDRY
+  FUNC --> GHMOD
+  FUNC --> GHTGT
+  FUNC --> ADO
+
+  FUNC --> APPI
+  APPI --> LAW
+  APPI --> WB
+
+  UAI --> FUNC

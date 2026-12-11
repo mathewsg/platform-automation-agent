@@ -17,7 +17,7 @@ from typing import Any
 
 from .catalog import Catalog, module_source
 from .config import NAMING_MODULE_PATH
-from .errors import RejectedRequest
+from .errors import IntegrationError, RejectedRequest
 from .models import DeploymentProfile, GenerationPlan, WorkRequest
 from .workspace import Workspace
 
@@ -152,9 +152,13 @@ def render(
             )
     coverage = {item.capability: item.module_names for item in plan.coverage}
     if len(coverage) != len(plan.coverage) or set(coverage) != set(request.capabilities):
-        raise RejectedRequest("The composition does not account for every requested capability.", "Needs information")
+        raise IntegrationError(
+            "Foundry returned an incomplete capability-coverage mapping.", retryable=True,
+        )
     if any(not names or any(name not in selected for name in names) for names in coverage.values()):
-        raise RejectedRequest("A capability has no available selected module. Cannot proceed.")
+        raise IntegrationError(
+            "Foundry returned capability coverage that references missing selected modules.", retryable=True,
+        )
     missing = {module.module_path for module in plan.modules} - catalog.modules.keys()
     missing.update(set(request.required_module_paths) - catalog.modules.keys())
     if missing:
@@ -172,6 +176,7 @@ def render(
                 raise RejectedRequest("An input update cannot replace an existing module source.", "Needs information")
     elif workspace is not None:
         raise RejectedRequest("Existing-code edits require operation update.", "Needs information")
+    expected_location = request.location or profile.location
 
     names = {name: name if workspace else f"ado_{task_id}_{name}" for name in selected}
     dependencies: dict[str, set[str]] = (
@@ -327,12 +332,14 @@ def render(
             )
         # Inject policy defaults only when the module actually declares the input.
         for key, default in {
-            "location": profile.location,
+            "location": expected_location,
             "subscription_id": profile.subscription_id,
         }.items():
             if key in schema.variables and (workspace is None or key in arguments):
                 if key in arguments and arguments[key] != default:
-                    raise RejectedRequest(f"Input {key} must match the administrator deployment profile.")
+                    raise RejectedRequest(
+                        f"Input {key} must match the request or administrator deployment profile."
+                    )
                 arguments[key] = default
         if "tags" in schema.variables and (workspace is None or "tags" in arguments):
             tags = arguments.get("tags", {})

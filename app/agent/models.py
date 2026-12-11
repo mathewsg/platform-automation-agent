@@ -41,6 +41,7 @@ class WorkRequest(StrictModel):
     target_repository: Annotated[str, Field(max_length=256)]
     target_directory: Annotated[str, Field(max_length=512)] = "."
     deployment_profile: str
+    location: Annotated[str, Field(min_length=1, max_length=64)] | None = None
     capabilities: Annotated[list[str], Field(min_length=1, max_length=30)]
     requirements: Annotated[str, Field(min_length=1, max_length=20000)]
     base_branch: str | None = None
@@ -75,6 +76,16 @@ class WorkRequest(StrictModel):
             or ":" in value
         ):
             raise ValueError("Use . for the root or a relative GitHub directory without hidden paths.")
+        return value
+
+    @field_validator("location")
+    @classmethod
+    def location_name(cls, value: str | None) -> str | None:
+        """Allow Azure-style short location names, not natural-language labels."""
+        if value is None:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9]+", value):
+            raise ValueError("Use an Azure location short name such as swedencentral.")
         return value
 
     @model_validator(mode="after")

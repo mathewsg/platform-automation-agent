@@ -258,6 +258,12 @@ class RequestAndRenderingTests(unittest.TestCase):
         request = work_request()
         self.assertEqual(parse_request(boards_rich_text(request)), request)
 
+    def test_request_accepts_location_short_name_and_rejects_labels(self):
+        parsed = parse_request(work_request(location="swedencentral").model_dump_json())
+        self.assertEqual(parsed.location, "swedencentral")
+        with self.assertRaisesRegex(RejectedRequest, "Invalid request fields: location"):
+            parse_request(work_request(location="Sweden Central").model_dump_json())
+
     def test_fenced_rich_text_preserves_literal_nonbreaking_spaces_quotes_and_backslashes(self):
         request = work_request(
             requirements='Keep a\u00a0b, quoted "x\u00a0y", C:\\files\\a\u00a0b, and literal &nbsp; unchanged.'
@@ -427,8 +433,15 @@ class RequestAndRenderingTests(unittest.TestCase):
         composition.modules[0].module_path = "modules/not-available"
         with self.assertRaisesRegex(RejectedRequest, "Module not available"):
             render(42, work_request(), composition, catalog(), PROFILE)
-        with self.assertRaisesRegex(RejectedRequest, "every requested capability"):
+        with self.assertRaisesRegex(IntegrationError, "capability-coverage mapping") as raised:
             render(42, work_request(), plan(coverage=[]), catalog(), PROFILE)
+        self.assertTrue(raised.exception.retryable)
+
+    def test_invalid_coverage_module_references_retry_instead_of_blocking(self):
+        composition = plan(coverage=[Coverage(capability="resource-group", module_names=["missing"])])
+        with self.assertRaisesRegex(IntegrationError, "missing selected modules") as raised:
+            render(42, work_request(), composition, catalog(), PROFILE)
+        self.assertTrue(raised.exception.retryable)
 
     def test_required_inputs_and_profile_location_are_enforced(self):
         composition = plan()
@@ -437,7 +450,7 @@ class RequestAndRenderingTests(unittest.TestCase):
             render(42, work_request(), composition, catalog(), PROFILE)
         composition = plan()
         composition.modules[0].inputs.append(Assignment(name="location", value_json='"elsewhere"'))
-        with self.assertRaisesRegex(RejectedRequest, "deployment profile"):
+        with self.assertRaisesRegex(RejectedRequest, "request or administrator deployment profile"):
             render(42, work_request(), composition, catalog(), PROFILE)
         composition = plan()
         composition.modules[0].inputs.append(
@@ -445,6 +458,16 @@ class RequestAndRenderingTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RejectedRequest, "tags conflict"):
             render(42, work_request(), composition, catalog(), PROFILE)
+
+    def test_request_location_overrides_profile_default_for_create(self):
+        output = hcl_document(render(
+            42,
+            work_request(location="northeurope"),
+            plan(),
+            catalog(),
+            PROFILE,
+        ))
+        self.assertEqual(output["module"]["ado_42_group"]["location"], "northeurope")
 
     def test_nested_output_references_are_resolved_without_raw_expressions(self):
         schemas = catalog()
@@ -824,11 +847,30 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(raised.exception.status, "Needs information")
         self.http.request.assert_called_once()
 
-    def test_composition_cannot_guess_an_unprovided_approved_interface(self):
+    def test_composition_retries_once_with_additional_approved_interface(self):
         self.http.request.side_effect = [
             self.answer({"module_paths": ["modules/group"]}),
             self.answer(plan(modules=[
                 ModuleSelection(name="other", module_path="modules/other-0", inputs=[]),
+            ]).model_dump()),
+            self.answer(plan(modules=[
+                ModuleSelection(name="other", module_path="modules/other-0", inputs=[]),
+            ]).model_dump()),
+        ]
+        result = self.planner.compose(work_request(), self.large_catalog(), PROFILE)
+        self.assertEqual(result.modules[0].module_path, "modules/other-0")
+        self.assertEqual(len(self.http.request.call_args_list), 3)
+        retried = json.loads(self.http.request.call_args_list[-1].kwargs["json"]["input"])
+        self.assertEqual(set(retried["catalog"]["modules"]), {"modules/group", "modules/other-0"})
+
+    def test_composition_still_fails_if_retry_selects_another_unprovided_interface(self):
+        self.http.request.side_effect = [
+            self.answer({"module_paths": ["modules/group"]}),
+            self.answer(plan(modules=[
+                ModuleSelection(name="other0", module_path="modules/other-0", inputs=[]),
+            ]).model_dump()),
+            self.answer(plan(modules=[
+                ModuleSelection(name="other1", module_path="modules/other-1", inputs=[]),
             ]).model_dump()),
         ]
         with self.assertRaises(IntegrationError) as raised:
