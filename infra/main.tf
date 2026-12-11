@@ -257,35 +257,74 @@ resource "azurerm_application_insights_workbook" "run_usage" {
     version = "Notebook/1.0"
     items = [
       {
+        type = 9
+        name = "time-range"
+        content = {
+          version = "KqlParameterItem/1.0"
+          parameters = [
+            {
+              id      = "c4be6533-b4e4-4a2d-b1ab-fce6764cb425"
+              version = "KqlParameterItem/1.0"
+              name    = "TimeRange"
+              type    = 4
+              value = {
+                durationMs = 14400000
+              }
+              typeSettings = {
+                selectableValues = [
+                  { durationMs = 300000 },
+                  { durationMs = 900000 },
+                  { durationMs = 1800000 },
+                  { durationMs = 3600000 },
+                  { durationMs = 14400000 },
+                  { durationMs = 43200000 },
+                  { durationMs = 86400000 },
+                  { durationMs = 172800000 },
+                  { durationMs = 259200000 },
+                  { durationMs = 604800000 },
+                  { durationMs = 1209600000 },
+                  { durationMs = 2419200000 },
+                  { durationMs = 2592000000 }
+                ]
+              }
+              timeContext = {
+                durationMs = 14400000
+              }
+            }
+          ]
+          style        = "pills"
+          queryType    = 0
+          resourceType = "microsoft.insights/components"
+        }
+      },
+      {
         type = 3
         name = "token-usage-by-run"
         content = {
-          version      = "KqlItem/1.0"
-          queryType    = 0
-          resourceType = "microsoft.insights/components"
-          title        = "Foundry token usage by run"
-          query        = <<-QUERY
+          version                  = "KqlItem/1.0"
+          queryType                = 0
+          resourceType             = "microsoft.insights/components"
+          title                    = "Foundry token usage by run"
+          query                    = <<-QUERY
             traces
             | where message startswith "Foundry usage task="
             | parse message with "Foundry usage task=" task_id:int " fingerprint=" fingerprint " calls=" calls:int " usage_samples=" usage_samples:int " input_tokens=" input_tokens:int " output_tokens=" output_tokens:int " total_tokens=" total_tokens:int " cached_input_tokens=" cached_input_tokens:int " cache_hit=" cache_hit
             | project TimeGenerated = timestamp, task_id, fingerprint, calls, usage_samples, input_tokens, output_tokens, total_tokens, cached_input_tokens, cache_hit
             | order by TimeGenerated desc
           QUERY
-          size         = 0
-          timeContext = {
-            durationMs = 604800000
-          }
+          size                     = 0
+          timeContextFromParameter = "TimeRange"
         }
       },
       {
         type = 3
         name = "token-summary"
         content = {
-          version      = "KqlItem/1.0"
-          queryType    = 0
-          resourceType = "microsoft.insights/components"
-          title        = "Token totals by hour"
-          query        = <<-QUERY
+          version                  = "KqlItem/1.0"
+          queryType                = 0
+          resourceType             = "microsoft.insights/components"
+          title                    = "Token totals by hour"
+          query                    = <<-QUERY
             traces
             | where message startswith "Foundry usage task="
             | parse message with * " input_tokens=" input_tokens:int " output_tokens=" output_tokens:int " total_tokens=" total_tokens:int " cached_input_tokens=" cached_input_tokens:int *
@@ -293,31 +332,27 @@ resource "azurerm_application_insights_workbook" "run_usage" {
             | project TimeGenerated = timestamp, runs, input_tokens, output_tokens, total_tokens, cached_input_tokens
             | order by TimeGenerated desc
           QUERY
-          size         = 0
-          timeContext = {
-            durationMs = 604800000
-          }
-          visualization = "timechart"
+          size                     = 0
+          timeContextFromParameter = "TimeRange"
+          visualization            = "timechart"
         }
       },
       {
         type = 3
         name = "function-outcomes"
         content = {
-          version      = "KqlItem/1.0"
-          queryType    = 0
-          resourceType = "microsoft.insights/components"
-          title        = "Function outcomes by operation"
-          query        = <<-QUERY
+          version                  = "KqlItem/1.0"
+          queryType                = 0
+          resourceType             = "microsoft.insights/components"
+          title                    = "Function outcomes by operation"
+          query                    = <<-QUERY
             requests
             | where name in ("GenerateTerraform", "PollBoards", "ReportFailedRequest")
             | summarize runs = count(), failures = countif(success == false), p95_duration = percentile(duration, 95) by name
             | order by name asc
           QUERY
-          size         = 0
-          timeContext = {
-            durationMs = 604800000
-          }
+          size                     = 0
+          timeContextFromParameter = "TimeRange"
         }
       }
     ]

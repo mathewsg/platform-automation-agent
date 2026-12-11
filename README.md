@@ -324,7 +324,7 @@ The catalog is cached immutably in Blob Storage using the resolved commit and co
 
 Monitor the three Functions (`PollBoards`, `GenerateTerraform`, `ReportFailedRequest`) in Application Insights. Logs contain task IDs and request fingerprints rather than generated code or credentials. Destination repositories remain responsible for private-module authentication, source-policy checks, Terraform validation/plan, and review.
 
-Each generation run now logs a single structured trace line with Foundry usage totals (`calls`, `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`) keyed by task and request fingerprint. Terraform deploys an Application Insights workbook by default (`enable_run_usage_workbook = true`) so operators can review per-run token usage and hourly totals. The outputs `run_usage_workbook_id` and `run_usage_workbook_name` identify that workbook; set `enable_run_usage_workbook = false` to skip it.
+Each generation run now logs a single structured trace line with Foundry usage totals (`calls`, `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`) keyed by task and request fingerprint. Terraform deploys an Application Insights workbook by default (`enable_run_usage_workbook = true`) so operators can review per-run token usage and hourly totals. The workbook includes a `TimeRange` picker (default: last 4 hours) that drives all queries. The outputs `run_usage_workbook_id` and `run_usage_workbook_name` identify that workbook; set `enable_run_usage_workbook = false` to skip it.
 
 ### Foundry rate limits (HTTP 429)
 
